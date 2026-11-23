@@ -27,7 +27,11 @@ const SECURITY_HEADERS = {
   'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
   'Content-Security-Policy': [
     "default-src 'self'",
-    "script-src 'self'",
+    // Cloudflare injects both its analytics beacon and a bot-challenge inline
+    // script into proxied HTML. The challenge script contains a fresh ray id on
+    // every request, so a hash cannot be pinned; unsafe-inline is required for
+    // it (the Django staff CSP already does the same).
+    "script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com",
     "style-src 'self' 'unsafe-inline'",
     'img-src \'self\' data: https:',
     "connect-src 'self'",

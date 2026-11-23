@@ -12,16 +12,22 @@ export function useAuth() {
   return context
 }
 
-const enrichUser = (userData) => ({
-  ...userData,
-  // Profile name arrives as snake_case from the API; mirror it in camelCase
-  // so components can rely on user.firstName / user.lastName.
-  firstName: userData.firstName || userData.first_name || '',
-  lastName: userData.lastName || userData.last_name || '',
-  isSuperuser: !!userData.isSuperuser,
-  isAdmin: !!userData.isSuperuser,
-  role: userData.isSuperuser ? 'admin' : (userData.isStaff || userData.is_staff ? 'staff' : 'user'),
-})
+const enrichUser = (userData) => {
+  // The API returns snake_case flags; a stored session may already carry the
+  // camelCase mirrors. Accept both so a superuser is never demoted to "staff".
+  const isSuperuser = !!(userData.is_superuser || userData.isSuperuser)
+  const isStaff = !!(userData.is_staff || userData.isStaff)
+  return {
+    ...userData,
+    // Profile name arrives as snake_case from the API; mirror it in camelCase
+    // so components can rely on user.firstName / user.lastName.
+    firstName: userData.firstName || userData.first_name || '',
+    lastName: userData.lastName || userData.last_name || '',
+    isSuperuser,
+    isAdmin: isSuperuser,
+    role: isSuperuser ? 'admin' : (isStaff ? 'staff' : 'user'),
+  }
+}
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null)

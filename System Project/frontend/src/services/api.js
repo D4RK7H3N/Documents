@@ -61,9 +61,17 @@ if (window.electronAPI?.getDeviceId) {
 apiClient.interceptors.request.use(
   async (config) => {
     startRequestLoading()
-    const token = await storage.get('authToken')
-    if (token) {
-      config.headers.Authorization = `Token ${token}`
+    // Never send a (possibly stale) token to the login endpoint. DRF's
+    // TokenAuthentication rejects an invalid token during initial(), before
+    // LoginViewSet ever checks the submitted credentials, so a leftover token
+    // in localStorage turns every login attempt into "Invalid token" 401s.
+    if (config.url?.includes('/api/auth/login/')) {
+      delete config.headers.Authorization
+    } else {
+      const token = await storage.get('authToken')
+      if (token) {
+        config.headers.Authorization = `Token ${token}`
+      }
     }
     return config
   },
