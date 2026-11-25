@@ -56,8 +56,24 @@ for i, (section, title, grade) in enumerate(ROWS, start=1):
 path = os.path.join(os.getcwd(), "tesda_sheet_test.xlsx")
 wb.save(path)
 
+# The importer now requires an explicit campus. This sheet mixes SHS and
+# bundled rows, so use a temporary campus that permits every level.
+from campuses.models import Campus, CampusLevel  # noqa: E402
+
+audit_campus, _ = Campus.objects.get_or_create(
+    code="TEST-ALIASES", defaults={"name": "Alias test campus", "address": ""}
+)
+for level in ("SHS", "TESDA", "COLLEGE"):
+    CampusLevel.objects.get_or_create(
+        campus=audit_campus, level=level, defaults={"can_enroll": True}
+    )
+
 with open(path, "rb") as fh:
-    resp = client.post("/api/students/bulk_upload/", {"file": fh}, format="multipart")
+    resp = client.post(
+        "/api/students/bulk_upload/",
+        {"file": fh, "campus": audit_campus.pk},
+        format="multipart",
+    )
 data = resp.json()
 print("status:", resp.status_code, "| created:", data.get("created_count"),
       "| rows_with_section:", data.get("rows_with_section"),
@@ -81,5 +97,7 @@ print("RESULT:", "ALL OFFICIAL NAMES MATCH" if not failures else f"{len(failures
 
 # cleanup
 Student.objects.filter(lrn__startswith="00TESDA").delete()
+CampusLevel.objects.filter(campus=audit_campus).delete()
+audit_campus.delete()
 os.remove(path)
 print("cleaned up - students now:", Student.objects.count())

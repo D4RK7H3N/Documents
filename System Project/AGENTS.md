@@ -124,7 +124,7 @@ Continue improving the School Management System — shipping UI consistency, enr
   endpoint is throttled 10/hour, so the setup does NOT post the login form.
   The suite caught a real bug: the students list kept the 15 s axios timeout
   and silently rendered empty rosters on slow links — now 120 s.
-- **Payment-flow audit** (`school_pos/test_other_flows.py`, API-level): tours,
+- **Payment-flow audit** (`school_pos/other_flows_check.py`, API-level; renamed from `test_other_flows.py` so Django test discovery no longer imports it): tours,
   dorm, graduation, GCash references, terminal attribution, delete flows —
   ALL PASS. It found and fixed 4 real bugs: graduation registration 500'd
   (serializer phantom fields `student_lrn`/`enrolled_at`/`lrn`), the
