@@ -39,8 +39,9 @@ from graduation.models import GraduationEvent, StudentGraduation, GraduationPaym
 from payments.models import Payment
 from tracks.models import Adviser, Strand, Course, Section
 from school_pos.middleware import resolve_terminal
-from campuses.permissions import CampusScopedMixin, scope_queryset
+from campuses.permissions import CampusScopedMixin, campus_ids_for_request, scope_queryset
 from campuses.rules import enforce_payment_campus, resolve_payment_campus, require_payment
+from campuses.levels import to_campus_level
 
 
 # Import helpers live in api.student_import, shared by the fast path and the
@@ -679,20 +680,24 @@ class StudentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelView
     @action(detail=False, methods=["get"])
     def statistics(self, request):
         """Get student statistics"""
-        total_students = Student.objects.count()
+        campus_ids = campus_ids_for_request(request)
+        students = Student.objects.filter(campus_id__in=campus_ids)
+        total_students = students.count()
 
         # Safe query for enrollment_status
         active_students = (
-            Student.objects.filter(enrollment_status="Active").count()
+            students.filter(enrollment_status="Active").count()
             if hasattr(Student, "enrollment_status")
             else 0
         )
 
-        active_dorm = DormAssignment.objects.filter(status="Active").count()
+        active_dorm = DormAssignment.objects.filter(
+            status="Active", student__campus_id__in=campus_ids
+        ).count()
 
         # Safe query for tuition_balance
         total_balance = (
-            Student.objects.aggregate(Sum("tuition_balance"))["tuition_balance__sum"]
+            students.aggregate(Sum("tuition_balance"))["tuition_balance__sum"]
             or 0
         )
 
@@ -4088,6 +4093,35 @@ class TourPaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.Model
 # ============== REVENUE VIEWSET ==============
 
 
+def _revenue_breakdowns(sources):
+    """Aggregate filtered revenue querysets by campus and by level."""
+    from collections import defaultdict
+
+    by_campus = defaultdict(lambda: {"code": "", "name": "", "total": 0.0, "count": 0})
+    by_level = defaultdict(lambda: {"level": "", "total": 0.0, "count": 0})
+    for queryset, amount_field, level_field in sources:
+        rows = queryset.values_list(
+            "campus__code", "campus__name", level_field, amount_field
+        )
+        for code, name, level, amount in rows:
+            value = float(amount or 0)
+            campus_key = code or "UNASSIGNED"
+            entry = by_campus[campus_key]
+            entry["code"] = campus_key
+            entry["name"] = name or "Unassigned"
+            entry["total"] += value
+            entry["count"] += 1
+            level_key = to_campus_level(level) if level else "WALK-IN"
+            item = by_level[level_key]
+            item["level"] = level_key
+            item["total"] += value
+            item["count"] += 1
+    return (
+        sorted(by_campus.values(), key=lambda x: -x["total"]),
+        sorted(by_level.values(), key=lambda x: -x["total"]),
+    )
+
+
 class RevenueViewSet(viewsets.ViewSet):
     """Revenue dashboard and reporting"""
 
@@ -4146,6 +4180,16 @@ class RevenueViewSet(viewsets.ViewSet):
             | Q(is_walk_in=True, sale__isnull=True)
             | Q(payment_type__isnull=True, sale__isnull=True, is_walk_in=False)
         ).select_related("student")
+
+        # Reports honour the same campus boundary as the rest of the API.
+        campus_ids = campus_ids_for_request(request)
+        pos_sales = pos_sales.filter(campus_id__in=campus_ids)
+        tuition_payments = tuition_payments.filter(campus_id__in=campus_ids)
+        assessment_payments = assessment_payments.filter(campus_id__in=campus_ids)
+        dorm_payments = dorm_payments.filter(campus_id__in=campus_ids)
+        tour_payments = tour_payments.filter(campus_id__in=campus_ids)
+        graduation_payments = graduation_payments.filter(campus_id__in=campus_ids)
+        general_payments = general_payments.filter(campus_id__in=campus_ids)
 
         # Filter POS sales
         if revenue_type == "" or revenue_type == "pos":
@@ -4489,24 +4533,12 @@ class RevenueViewSet(viewsets.ViewSet):
         # Uses the same filtered querysets as the list so the date range,
         # search and type filters apply to the figures, not just the rows.
         total_pos = pos_sales.aggregate(t=Sum("amount_paid"))["t"] or 0
-        total_tuition = (
-            TuitionPayment.objects.aggregate(Sum("amount"))["amount__sum"] or 0
-        )
-        total_assessment = (
-            AssessmentPayment.objects.aggregate(Sum("amount"))["amount__sum"] or 0
-        )
-        total_dorm = DormPayment.objects.aggregate(Sum("amount"))["amount__sum"] or 0
-        total_tour = TourPayment.objects.aggregate(Sum("amount"))["amount__sum"] or 0
-        total_graduation = (
-            GraduationPayment.objects.aggregate(Sum("amount"))["amount__sum"] or 0
-        )
-        total_general = (
-            Payment.objects.filter(
-                Q(payment_type__in=['Miscellaneous', 'Laboratory', 'Assessment', 'Other', 'Graduation'])
-                | Q(is_walk_in=True, sale__isnull=True)
-                | Q(payment_type__isnull=True, sale__isnull=True, is_walk_in=False)
-            ).aggregate(Sum("amount"))["amount__sum"] or 0
-        )
+        total_tuition = tuition_payments.aggregate(t=Sum("amount"))["t"] or 0
+        total_assessment = assessment_payments.aggregate(t=Sum("amount"))["t"] or 0
+        total_dorm = dorm_payments.aggregate(t=Sum("amount"))["t"] or 0
+        total_tour = tour_payments.aggregate(t=Sum("amount"))["t"] or 0
+        total_graduation = graduation_payments.aggregate(t=Sum("amount"))["t"] or 0
+        total_general = general_payments.aggregate(t=Sum("amount"))["t"] or 0
         total_revenue = (
             total_pos
             + total_tuition
@@ -4609,16 +4641,12 @@ class RevenueViewSet(viewsets.ViewSet):
 
         # Count transactions
         pos_count = pos_sales.count()
-        tuition_count = TuitionPayment.objects.count()
-        assessment_count = AssessmentPayment.objects.count()
-        dorm_count = DormPayment.objects.count()
-        tour_count = TourPayment.objects.count()
-        graduation_count = GraduationPayment.objects.count()
-        general_count = Payment.objects.filter(
-            Q(payment_type__in=['Miscellaneous', 'Laboratory', 'Assessment', 'Other', 'Graduation'])
-            | Q(is_walk_in=True, sale__isnull=True)
-            | Q(payment_type__isnull=True, sale__isnull=True, is_walk_in=False)
-        ).count()
+        tuition_count = tuition_payments.count()
+        assessment_count = assessment_payments.count()
+        dorm_count = dorm_payments.count()
+        tour_count = tour_payments.count()
+        graduation_count = graduation_payments.count()
+        general_count = general_payments.count()
         total_transactions = (
             pos_count
             + tuition_count
@@ -4629,9 +4657,21 @@ class RevenueViewSet(viewsets.ViewSet):
             + general_count
         )
 
+        campus_breakdown, level_breakdown = _revenue_breakdowns([
+            (pos_sales, "amount_paid", "student__level_type"),
+            (tuition_payments, "amount", "student__level_type"),
+            (assessment_payments, "amount", "student__level_type"),
+            (dorm_payments, "amount", "assignment__student__level_type"),
+            (tour_payments, "amount", "student__level_type"),
+            (graduation_payments, "amount", "student__level_type"),
+            (general_payments, "amount", "student__level_type"),
+        ])
+
         return Response(
             {
                 "revenue": revenue_list,
+                "by_campus": campus_breakdown,
+                "by_level": level_breakdown,
                 # Cross-terminal aggregation is admin-only data: a cashier
                 # login must not learn the takings of other registers.
                 "by_terminal": by_terminal if request.user.is_superuser else [],

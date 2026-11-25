@@ -199,3 +199,80 @@ class CampusRuleTests(TestCase):
         self.assertEqual(
             [r["name"] for r in main.get("results", main)], ["TESDA-RULE"]
         )
+
+
+class CampusReportTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        from tuition.models import TuitionPayment
+
+        cls.main = Campus.objects.get_or_create(
+            code="DEFAULT", defaults={"name": "Main", "address": "Main St."}
+        )[0]
+        cls.amparo = Campus.objects.get_or_create(
+            code="AMPARO", defaults={"name": "Amparo", "address": "Amparo St."}
+        )[0]
+        cls.superuser = User.objects.create_superuser(
+            username="report-super", email="report@example.test", password="pw"
+        )
+        cls.staff_main = User.objects.create_user(
+            username="report-main", email="main@example.test", password="pw", is_staff=True
+        )
+        profile, _ = StaffProfile.objects.get_or_create(user=cls.staff_main)
+        profile.campuses.add(cls.main)
+
+        cls.tesda_student = Student.objects.create(
+            lrn="300000000001", first_name="Main", last_name="Learner",
+            level_type="BUN", college_year="1", campus=cls.main,
+        )
+        cls.shs_student = Student.objects.create(
+            lrn="300000000002", first_name="Amparo", last_name="Learner",
+            level_type="SHS", shs_grade="11", campus=cls.amparo,
+        )
+        TuitionPayment.objects.create(
+            student=cls.tesda_student, amount="1000", method="Cash",
+            reference_number="CAMP-TEST-1",
+            payment_date="2026-11-01", campus=cls.main,
+        )
+        TuitionPayment.objects.create(
+            student=cls.shs_student, amount="2000", method="Cash",
+            reference_number="CAMP-TEST-2",
+            payment_date="2026-11-01", campus=cls.amparo,
+        )
+
+    def client_for(self, user):
+        client = APIClient()
+        client.force_authenticate(user=user)
+        return client
+
+    def test_admin_sees_combined_revenue_with_breakdowns(self):
+        data = self.client_for(self.superuser).get("/api/revenue/").data
+        self.assertEqual(data["totals"]["total_revenue"], 3000.0)
+        by_campus = {x["code"]: x["total"] for x in data["by_campus"]}
+        self.assertEqual(by_campus.get("DEFAULT"), 1000.0)
+        self.assertEqual(by_campus.get("AMPARO"), 2000.0)
+        by_level = {x["level"]: x["total"] for x in data["by_level"]}
+        self.assertEqual(by_level.get("TESDA"), 1000.0)
+        self.assertEqual(by_level.get("SHS"), 2000.0)
+
+    def test_admin_campus_param_narrows_revenue(self):
+        data = self.client_for(self.superuser).get(
+            "/api/revenue/?campus=AMPARO"
+        ).data
+        self.assertEqual(data["totals"]["total_revenue"], 2000.0)
+        self.assertEqual([x["code"] for x in data["by_campus"]], ["AMPARO"])
+
+    def test_scoped_user_sees_only_own_campus_revenue(self):
+        client = self.client_for(self.staff_main)
+        data = client.get("/api/revenue/").data
+        self.assertEqual(data["totals"]["total_revenue"], 1000.0)
+        data = client.get("/api/revenue/?campus=AMPARO").data
+        self.assertEqual(data["totals"]["total_revenue"], 0)
+        self.assertEqual(data["revenue"], [])
+
+    def test_dashboard_statistics_scoped(self):
+        client = self.client_for(self.staff_main)
+        data = client.get("/api/students/statistics/").data
+        self.assertEqual(data["total_students"], 1)
+        data = self.client_for(self.superuser).get("/api/students/statistics/").data
+        self.assertEqual(data["total_students"], 2)

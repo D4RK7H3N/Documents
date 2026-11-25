@@ -30,6 +30,23 @@ def allowed_campus_ids(user):
     return set(profile.campuses.values_list("id", flat=True))
 
 
+def campus_ids_for_request(request):
+    """Campuses a report should cover: ?campus narrows the user's own set."""
+    ids = allowed_campus_ids(request.user)
+    param = getattr(request, "query_params", {}).get("campus")
+    if not param:
+        return ids
+    text = str(param).strip()
+    from .models import Campus
+    campus = (
+        Campus.objects.filter(pk=int(text)).first() if text.isdigit()
+        else Campus.objects.filter(code=text.upper()).first()
+    )
+    if campus is None or campus.pk not in ids:
+        return set()
+    return {campus.pk}
+
+
 def scope_queryset(queryset, user):
     """Filter a queryset to the user's campuses (no-op for campus-free models)."""
     try:
