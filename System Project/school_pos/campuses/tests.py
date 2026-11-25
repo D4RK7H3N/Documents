@@ -464,3 +464,64 @@ class AuditCommandTests(TestCase):
         problems = [v["problem"] for v in self.audit()["violations"]]
         self.assertIn("campus cannot enroll this level", problems)
         self.assertIn("campus cannot collect payments for this level", problems)
+
+
+class WalkInPaymentCampusTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        from rest_framework.test import APIRequestFactory
+        cls.factory = APIRequestFactory()
+        cls.main = Campus.objects.get_or_create(
+            code="DEFAULT", defaults={"name": "Main", "address": "Main St."}
+        )[0]
+        cls.amparo = Campus.objects.get_or_create(
+            code="AMPARO", defaults={"name": "Amparo", "address": "Amparo St."}
+        )[0]
+        cls.single = User.objects.create_user(
+            username="walk-single", email="ws@example.test", password="pw", is_staff=True
+        )
+        profile, _ = StaffProfile.objects.get_or_create(user=cls.single)
+        profile.campuses.add(cls.main)
+        cls.both = User.objects.create_user(
+            username="walk-both", email="wb@example.test", password="pw", is_staff=True
+        )
+        profile, _ = StaffProfile.objects.get_or_create(user=cls.both)
+        profile.campuses.add(cls.main, cls.amparo)
+        cls.superuser = User.objects.create_superuser(
+            username="walk-super", email="wsuper@example.test", password="pw"
+        )
+
+    def request_for(self, user):
+        request = self.factory.post("/api/payments/", {})
+        request.user = user
+        return request
+
+    def test_single_campus_user_defaults_walkin_campus(self):
+        from campuses.rules import resolve_payment_campus
+        campus = resolve_payment_campus(self.request_for(self.single), {})
+        self.assertEqual(campus.pk, self.main.pk)
+
+    def test_multi_campus_user_must_choose(self):
+        from campuses.rules import resolve_payment_campus
+        from rest_framework.serializers import ValidationError
+        with self.assertRaises(ValidationError) as ctx:
+            resolve_payment_campus(self.request_for(self.both), {})
+        self.assertIn("walk-in", str(ctx.exception.detail["campus"]))
+        with self.assertRaises(ValidationError):
+            resolve_payment_campus(self.request_for(self.superuser), {})
+
+    def test_api_rejects_walkin_payment_without_campus(self):
+        client = APIClient(); client.force_authenticate(user=self.both)
+        response = client.post("/api/payments/", {
+            "amount": "100", "payment_method": "Cash", "is_walk_in": True,
+        }, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("campus", str(response.data))
+
+    def test_api_walkin_payment_succeeds_with_explicit_campus(self):
+        client = APIClient(); client.force_authenticate(user=self.both)
+        response = client.post("/api/payments/", {
+            "amount": "100", "payment_method": "Cash", "is_walk_in": True,
+            "campus": self.amparo.pk,
+        }, format="json")
+        self.assertEqual(response.status_code, 201, str(response.data))

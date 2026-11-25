@@ -85,7 +85,7 @@ def resolve_payment_campus(request, attrs=None, error_class=DrfValidationError):
     if student is not None and getattr(student, "campus_id", None):
         return student.campus
     raise error_class({
-        "campus": "Specify a campus for this payment — your account can use several."
+        "campus": "Specify a campus for this walk-in payment — your account can use several."
     })
 
 
