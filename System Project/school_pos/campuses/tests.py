@@ -417,3 +417,50 @@ class ImporterCampusTests(TestCase):
         preview_body = self.preview(client, self.main.pk).data
         self.commit(client, preview_body, self.main.pk)
         self.assertFalse(Student.objects.filter(last_name="Dela Cruz").exists())
+
+
+class AuditCommandTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        from django.core.management import call_command
+        cls.call_command = call_command
+        cls.shs_campus = Campus.objects.create(
+            name="Audit SHS", code="AUDIT-SHS", address="SHS St."
+        )
+        CampusLevel.objects.create(
+            campus=cls.shs_campus, level="SHS",
+            can_enroll=True, can_collect_payments=True,
+        )
+        cls.no_permission = Campus.objects.create(
+            name="Audit None", code="AUDIT-NONE", address="None St."
+        )
+
+    def audit(self):
+        from campuses.management.commands.audit_campuses import Command
+        return Command().run_audit()
+
+    def test_clean_case_has_no_violations(self):
+        from tuition.models import TuitionPayment
+        student = Student.objects.create(
+            lrn="400000000001", first_name="Clean", last_name="Learner",
+            level_type="SHS", shs_grade="11", campus=self.shs_campus,
+        )
+        TuitionPayment.objects.create(
+            student=student, campus=self.shs_campus, amount="500",
+            method="Cash", reference_number="AUDIT-CLEAN-1",
+        )
+        self.assertEqual(self.audit()["violations"], [])
+
+    def test_violation_case_is_flagged(self):
+        from tuition.models import TuitionPayment
+        student = Student.objects.create(
+            lrn="400000000002", first_name="Bad", last_name="Learner",
+            level_type="SHS", shs_grade="11", campus=self.no_permission,
+        )
+        TuitionPayment.objects.create(
+            student=student, campus=self.no_permission, amount="500",
+            method="Cash", reference_number="AUDIT-BAD-1",
+        )
+        problems = [v["problem"] for v in self.audit()["violations"]]
+        self.assertIn("campus cannot enroll this level", problems)
+        self.assertIn("campus cannot collect payments for this level", problems)
