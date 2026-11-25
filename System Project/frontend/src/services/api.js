@@ -238,6 +238,15 @@ bulkUpload: (formData) => data(apiClient.post('/api/students/bulk_upload/', form
        // would cut the request off mid-import and look like a failure.
        timeout: 300000,
      })),
+     // Two-step import used by the dialog: parse first, show an editable
+     // confirmation screen, then commit only what the operator approved.
+     importPreview: (formData) => data(apiClient.post('/api/students/bulk_upload/preview/', formData, {
+       headers: { 'Content-Type': 'multipart/form-data' },
+       timeout: 300000,
+     })),
+     importCommit: (payload) => data(apiClient.post('/api/students/bulk_upload/commit/', payload, {
+       timeout: 300000,
+     })),
      // Live count for the importing screen: the import registers itself under
      // a progress id and updates it per row while the request is still running.
      importProgress: (id) => data(apiClient.get(`/api/students/bulk_upload/progress/?id=${encodeURIComponent(id)}`, { timeout: 10000 })),
