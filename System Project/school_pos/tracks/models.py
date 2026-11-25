@@ -39,6 +39,7 @@ class Strand(models.Model):
     """Academic strand under a track (e.g., STEM, ABM, HUMSS under Academic Track)"""
 
     level = models.CharField(max_length=10, choices=[("COLLEGE", "College"), ("TESDA", "TESDA / Bundled"), ("SHS", "Senior High School")], default="SHS")
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.SET_NULL, null=True, blank=True, related_name="strands")
     track = models.ForeignKey(Track, on_delete=models.CASCADE, related_name="strands")
     name = models.CharField(max_length=200)
     code = models.CharField(max_length=20)
@@ -77,6 +78,7 @@ class Course(models.Model):
     """College or Bundled course (e.g., BS Computer Science, BSBA)"""
 
     level = models.CharField(max_length=10, choices=[("COLLEGE", "College"), ("TESDA", "TESDA / Bundled"), ("SHS", "Senior High School")], default="TESDA")
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.SET_NULL, null=True, blank=True, related_name="courses")
     LEVEL_TYPE_CHOICES = [
         ("COL", "College"),
         ("BUN", "Bundled"),
