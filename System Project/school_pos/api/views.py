@@ -39,6 +39,7 @@ from graduation.models import GraduationEvent, StudentGraduation, GraduationPaym
 from payments.models import Payment
 from tracks.models import Adviser, Strand, Course, Section
 from school_pos.middleware import resolve_terminal
+from campuses.permissions import CampusScopedMixin, scope_queryset
 
 
 # Import helpers live in api.student_import, shared by the fast path and the
@@ -309,7 +310,7 @@ class LoginViewSet(viewsets.ViewSet):
 _BULK_IMPORT_PROGRESS = {}
 
 
-class StudentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
+class StudentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelViewSet):
     """Student CRUD operations"""
 
     queryset = Student.objects.all()
@@ -365,7 +366,7 @@ class StudentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
                 | Q(lrn__icontains=search)
             )
 
-        return queryset
+        return scope_queryset(queryset, self.request.user)
 
     def get_serializer_class(self):
         if self.action == "retrieve":
@@ -1987,7 +1988,7 @@ class StudentDocumentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
         return Response(serializer.data)
 
 
-class DormBuildingViewSet(viewsets.ModelViewSet):
+class DormBuildingViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """Dorm building management"""
 
     queryset = (
@@ -2033,7 +2034,7 @@ class DormBuildingViewSet(viewsets.ModelViewSet):
         )
 
 
-class DormRoomViewSet(viewsets.ModelViewSet):
+class DormRoomViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """Dorm room management"""
 
     queryset = (
@@ -2080,7 +2081,7 @@ class DormRoomViewSet(viewsets.ModelViewSet):
         return Response(serializer.data)
 
 
-class DormAssignmentViewSet(viewsets.ModelViewSet):
+class DormAssignmentViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """Dorm assignment management"""
 
     queryset = DormAssignment.objects.all()
@@ -2122,7 +2123,7 @@ class DormAssignmentViewSet(viewsets.ModelViewSet):
         )
 
 
-class DormPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
+class DormPaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelViewSet):
     """Dorm payment management"""
 
     queryset = DormPayment.objects.all()
@@ -2219,7 +2220,7 @@ class ProductViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
         )
 
 
-class SaleViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
+class SaleViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelViewSet):
     """Sales management"""
 
     queryset = Sale.objects.all().order_by("-created_at")
@@ -2256,7 +2257,7 @@ class SaleViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
             else:
                 queryset = queryset.filter(payment_status=payment_status)
 
-        return queryset
+        return scope_queryset(queryset, self.request.user)
 
     def create(self, request, *args, **kwargs):
         """Override create to return proper serialized sale"""
@@ -2390,14 +2391,14 @@ class SaleViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
         )
 
 
-class TuitionPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
+class TuitionPaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelViewSet):
     """Tuition payment management - handles payments and updates student balance"""
 
     serializer_class = TuitionPaymentSerializer
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return TuitionPayment.objects.all().select_related("student").order_by("-date")
+        return scope_queryset(TuitionPayment.objects.all().select_related("student").order_by("-date"), self.request.user)
 
     def _ensure_unique_reference(self, payment):
         """The RCT reference is minted as max+1; two cashiers settling at the
@@ -2947,7 +2948,7 @@ class TuitionPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
 # ============== GRADUATION VIEWSETS ==============
 
 
-class GraduationEventViewSet(viewsets.ModelViewSet):
+class GraduationEventViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """Graduation event management"""
 
     queryset = GraduationEvent.objects.all().order_by("-event_date")
@@ -3018,7 +3019,7 @@ class GraduationEventViewSet(viewsets.ModelViewSet):
         if status:
             queryset = queryset.filter(status=status)
 
-        return queryset.order_by("-event_date")
+        return scope_queryset(queryset.order_by("-event_date"), self.request.user)
 
     @action(detail=True, methods=["get"])
     def statistics(self, request, pk=None):
@@ -3035,7 +3036,7 @@ class GraduationEventViewSet(viewsets.ModelViewSet):
         )
 
 
-class StudentGraduationViewSet(viewsets.ModelViewSet):
+class StudentGraduationViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """Student graduation management"""
 
     queryset = StudentGraduation.objects.all().order_by("-registration_date")
@@ -3069,7 +3070,7 @@ class StudentGraduationViewSet(viewsets.ModelViewSet):
         if event_id:
             queryset = queryset.filter(graduation_event_id=event_id)
 
-        return queryset.order_by("-registration_date")
+        return scope_queryset(queryset.order_by("-registration_date"), self.request.user)
 
     @action(detail=False, methods=["post"])
     def bulk_enroll(self, request):
@@ -3173,7 +3174,7 @@ class StudentGraduationViewSet(viewsets.ModelViewSet):
         )
 
 
-class GraduationPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
+class GraduationPaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelViewSet):
     """Graduation payment management"""
 
     queryset = GraduationPayment.objects.all().order_by("-payment_date")
@@ -3315,7 +3316,7 @@ class AssessmentTypeViewSet(viewsets.ModelViewSet):
         return Response(serializer.data)
 
 
-class StudentAssessmentViewSet(viewsets.ModelViewSet):
+class StudentAssessmentViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """Student assessment management"""
 
     queryset = StudentAssessment.objects.all().order_by("-date_assessed")
@@ -3460,7 +3461,7 @@ class StudentAssessmentViewSet(viewsets.ModelViewSet):
         )
 
 
-class AssessmentPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
+class AssessmentPaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelViewSet):
     """Assessment payment management"""
 
     queryset = AssessmentPayment.objects.all().order_by("-payment_date")
@@ -3649,7 +3650,7 @@ class AssessmentPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
 # ============== TOUR VIEWSETS ==============
 
 
-class EducationalTourViewSet(viewsets.ModelViewSet):
+class EducationalTourViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """Educational tour management"""
 
     queryset = EducationalTour.objects.all().order_by("-tour_date")
@@ -3697,7 +3698,7 @@ class EducationalTourViewSet(viewsets.ModelViewSet):
         )
 
 
-class TourEnrollmentViewSet(viewsets.ModelViewSet):
+class TourEnrollmentViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """Tour enrollment management"""
 
     queryset = TourEnrollment.objects.all().order_by("-enrollment_date")
@@ -3875,7 +3876,7 @@ class TourEnrollmentViewSet(viewsets.ModelViewSet):
         )
 
 
-class TourPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
+class TourPaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelViewSet):
     """Tour payment management"""
 
     queryset = TourPayment.objects.all().order_by("-payment_date")
@@ -5092,7 +5093,7 @@ class RevenueViewSet(viewsets.ViewSet):
         )
 
 
-class PaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
+class PaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelViewSet):
     """Payment CRUD for Miscellaneous/Laboratory/Assessment/Other (non-tuition) payments"""
 
     permission_classes = [IsAuthenticated]
@@ -5124,7 +5125,7 @@ class PaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
                 | Q(student__lrn__icontains=search)
             )
 
-        return queryset
+        return scope_queryset(queryset, self.request.user)
 
     @action(detail=False, methods=["get"])
     def ledger(self, request):
@@ -5224,7 +5225,7 @@ class PaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
         return PaymentSerializer
 
 
-class StudentChargeViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
+class StudentChargeViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelViewSet):
     """Outstanding per-item balances (created when the cashier takes a partial payment)."""
 
     serializer_class = StudentChargeSerializer
@@ -5248,7 +5249,7 @@ class StudentChargeViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
             queryset = queryset.filter(student_id=student_id)
         if outstanding:
             queryset = queryset.exclude(status="paid")
-        return queryset
+        return scope_queryset(queryset, self.request.user)
 
     @action(detail=True, methods=["post"])
     def pay(self, request, pk=None):
@@ -5372,7 +5373,7 @@ class StudentChargeViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
         )
 
 
-class TerminalViewSet(viewsets.ReadOnlyModelViewSet):
+class TerminalViewSet(CampusScopedMixin, viewsets.ReadOnlyModelViewSet):
     """POS terminals registered from Electron device ids.
 
     `current` resolves the calling device from its X-Device-Id header, so the
@@ -5431,7 +5432,7 @@ class AdviserViewSet(viewsets.ModelViewSet):
         return qs
 
 
-class DisbursementViewSet(viewsets.ModelViewSet):
+class DisbursementViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """Register expenses the cashier logs as they happen.
 
     Cashiers see and manage only their own entries; superusers see all.
@@ -5447,7 +5448,7 @@ class DisbursementViewSet(viewsets.ModelViewSet):
         date = self.request.query_params.get("date")
         if date:
             qs = qs.filter(date=date)
-        return qs
+        return scope_queryset(qs, self.request.user)
 
     def perform_create(self, serializer):
         serializer.save(created_by=self.request.user)

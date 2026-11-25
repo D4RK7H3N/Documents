@@ -18,6 +18,8 @@ from .serializers import (
     SectionListSerializer,
 )
 
+from campuses.permissions import CampusScopedMixin, scope_queryset
+
 
 class TrackViewSet(viewsets.ModelViewSet):
     """
@@ -83,7 +85,7 @@ class TrackViewSet(viewsets.ModelViewSet):
         return Response(serializer.data)
 
 
-class StrandViewSet(viewsets.ModelViewSet):
+class StrandViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """
     ViewSet for managing academic strands.
 
@@ -132,7 +134,7 @@ class StrandViewSet(viewsets.ModelViewSet):
         if is_active is not None:
             queryset = queryset.filter(is_active=is_active.lower() == "true")
 
-        return queryset.order_by("track__name", "name")
+        return scope_queryset(queryset.order_by("track__name", "name"), self.request.user)
 
     @action(detail=False, methods=["get"])
     def active(self, request):
@@ -257,7 +259,7 @@ class StrandViewSet(viewsets.ModelViewSet):
         return Response(options)
 
 
-class CourseViewSet(viewsets.ModelViewSet):
+class CourseViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """
     ViewSet for managing courses (College and Bundled programs).
 
@@ -295,7 +297,7 @@ class CourseViewSet(viewsets.ModelViewSet):
         if is_active is not None:
             queryset = queryset.filter(is_active=is_active.lower() == "true")
 
-        return queryset.order_by("name")
+        return scope_queryset(queryset.order_by("name"), self.request.user)
 
     @action(detail=False, methods=["get"])
     def active(self, request):
@@ -364,7 +366,7 @@ class CourseViewSet(viewsets.ModelViewSet):
 # ============== SECTION VIEWS ==============
 
 
-class SectionViewSet(viewsets.ModelViewSet):
+class SectionViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """ViewSet for managing sections."""
 
     queryset = Section.objects.all()
@@ -395,7 +397,7 @@ class SectionViewSet(viewsets.ModelViewSet):
         is_active = self.request.query_params.get("active", None)
         if is_active is not None:
             queryset = queryset.filter(is_active=is_active.lower() == "true")
-        return queryset.order_by("level_type", "grade_year", "name")
+        return scope_queryset(queryset.order_by("level_type", "grade_year", "name"), self.request.user)
 
     @action(detail=False, methods=["get"])
     def active(self, request):
