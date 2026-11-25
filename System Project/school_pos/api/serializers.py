@@ -215,6 +215,7 @@ class StudentSerializer(serializers.ModelSerializer):
     class Meta:
         model = Student
         fields = [
+            "campus",
             "id",
             "lrn",
             "student_id",
@@ -981,6 +982,7 @@ class SaleSerializer(serializers.ModelSerializer):
 
 
 class SaleCreateSerializer(CampusPaymentValidationMixin, serializers.Serializer):
+    campus = serializers.IntegerField(required=False, allow_null=True)
     """Serializer for creating sales with items"""
 
     student_id = serializers.IntegerField(required=False, allow_null=True)
@@ -1650,8 +1652,6 @@ class StudentChargeSerializer(serializers.ModelSerializer):
 
 
 from sales.models import Terminal as SalesTerminal
-from campuses.rules import (CampusPaymentValidationMixin, find_campus,
-                            require_enrollment, to_campus_level)
 
 
 class TerminalSerializer(serializers.ModelSerializer):
