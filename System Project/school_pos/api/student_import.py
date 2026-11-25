@@ -30,7 +30,6 @@ from decimal import Decimal, InvalidOperation
 from django.db.models import Sum
 from django.utils import timezone
 from openpyxl import load_workbook
-import xlrd
 
 from students.models import Student
 from tracks.models import Course, Section, Strand
@@ -363,6 +362,8 @@ def read_sheets(payload, filename):
             rows = [list(row) for row in workbook[name].iter_rows(values_only=True)]
             sheets.append({"name": name, "rows": rows})
     elif lower.endswith(".xls"):
+        import xlrd  # optional: only old .xls uploads need it
+
         book = xlrd.open_workbook(file_contents=payload)
         for sheet in book.sheets():
             rows = []
@@ -822,7 +823,8 @@ def extract_records(sheet, filename, hmap=None, defaults=None):
     return {
         "sheet": sheet.get("name", ""),
         "header_row": header_index + 1,
-        "detected_columns": {k: v for k, v in hmap.items() if not k.startswith("_")},
+        "detected_columns": {k: v for k, v in hmap.items()
+                             if not k.startswith("_") and v},
         "defaults": defaults,
         "records": records,
         "skipped_reason": "",
@@ -841,11 +843,13 @@ def build_preview(sheets, filename):
                 "sheet": sheet.get("name", ""), "header_row": None,
                 "detected_columns": {}, "defaults": {}, "records": [],
                 "skipped_reason": "Summary/tally sheet - not a class list.",
-                "name_column": None, "duplicate_name_columns": [],
+                "name_column": None, "duplicate_name_columns": [], "record_count": 0,
             })
             continue
         preview = extract_records(sheet, filename)
-        result["sheets"].append({k: v for k, v in preview.items() if k != "records"})
+        summary = {k: v for k, v in preview.items() if k != "records"}
+        summary["record_count"] = len(preview["records"])
+        result["sheets"].append(summary)
         result["records"].extend(preview["records"])
     result["totals"]["sheets"] = sum(1 for s in result["sheets"] if not s.get("skipped_reason"))
     result["totals"]["records"] = len(result["records"])

@@ -807,7 +807,7 @@ export default function SectionsPage() {
                       <button key={s.sheet} onClick={() => setActiveSheet(s.sheet)}
                         className={`px-3 py-1.5 rounded-lg text-xs font-medium border ${activeSheet === s.sheet ? 'bg-blue-600 text-white border-blue-600' : 'bg-gray-50 text-gray-600 border-gray-200'}`}>
                         {s.sheet}
-                        <span className="ml-1 opacity-70">({s.skipped_reason ? 'skipped' : (s.records?.length ?? 0)})</span>
+                        <span className="ml-1 opacity-70">({s.skipped_reason ? 'skipped' : (s.record_count ?? s.records?.length ?? 0)})</span>
                       </button>
                     ))}
                   </div>
@@ -820,7 +820,7 @@ export default function SectionsPage() {
                         <>
                           <p className="text-xs text-gray-500">
                             Header row {s.header_row || '?'} &middot; columns read:{' '}
-                            {Object.entries(s.detected_columns || {}).map(([field, col]) => `${field} → ${col}`).join(', ') || 'none'}
+                            {Object.entries(s.detected_columns || {}).filter(([, col]) => col).map(([field, col]) => `${field} → ${col}`).join(', ') || 'none'}
                           </p>
                           <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 rounded-xl border border-gray-200 p-3 bg-gray-50">
                             {['section', 'level_type', 'grade_level', 'strand', 'course'].map(field => (
