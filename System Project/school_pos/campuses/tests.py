@@ -569,3 +569,18 @@ class ChargeSettlementRevenueTests(TestCase):
         self.assertEqual(
             {x["level"]: x["total"] for x in data["by_level"]}.get("TESDA"), 1500.0
         )
+
+    def test_staff_revenue_sees_settlement_on_own_terminal(self):
+        from staff.models import StaffProfile
+        staff = User.objects.create_user(
+            username="staff-revenue", email="sr@example.test", password="pw", is_staff=True
+        )
+        profile, _ = StaffProfile.objects.get_or_create(user=staff)
+        profile.campuses.add(self.main)
+        client = APIClient(); client.force_authenticate(user=staff)
+        data = client.get("/api/revenue/").data
+        self.assertEqual(len(data["by_terminal"]), 1)
+        self.assertEqual(data["by_terminal"][0]["general"], 1500.0)
+        rows = [r for r in data["revenue"] if r["customer"] == "Revenue Learner"]
+        self.assertEqual(len(rows), 1)
+        self.assertIn("terminal", rows[0])

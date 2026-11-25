@@ -4558,6 +4558,13 @@ class RevenueViewSet(viewsets.ViewSet):
                         "amount": float(payment.amount),
                         "method": payment.payment_method,
                         "reference": _or_no(payment.reference_number, payment.created_at, payment.id),
+                        # Needed by Staff Revenue: it scopes rows to the
+                        # cashier's own register. Without this key every
+                        # general payment (including charge settlements) was
+                        # filtered out of that page.
+                        "terminal": (
+                            payment.terminal.name or payment.terminal.device_id
+                        ) if payment.terminal else None,
                         "products": [
                             {
                                 "name": payment.remarks.strip() if payment.remarks else payment.payment_type or "General Payment",
@@ -4619,6 +4626,7 @@ class RevenueViewSet(viewsets.ViewSet):
                 "staff_names": [],
                 "pos": Decimal("0"),
                 "tuition": Decimal("0"),
+                "general": Decimal("0"),
                 "transactions": 0,
             })
             if staff_name and staff_name not in b["staff_names"]:
@@ -4665,6 +4673,26 @@ class RevenueViewSet(viewsets.ViewSet):
                 b["tuition"] += r["tuition_sum"] or Decimal("0")
                 b["transactions"] += r["txn"]
 
+        if revenue_type in ("", "general"):
+            for r in (
+                general_payments.values(
+                    "terminal__device_id",
+                    "terminal__name",
+                    "created_by__first_name",
+                    "created_by__last_name",
+                    "created_by__username",
+                )
+                .annotate(general_sum=Sum("amount"), txn=Count("id"))
+            ):
+                device_id = r["terminal__device_id"]
+                b = _bucket(
+                    device_id,
+                    _display_name(device_id, r["terminal__name"]),
+                    _staff_name(r["created_by__first_name"], r["created_by__last_name"], r["created_by__username"]),
+                )
+                b["general"] += r["general_sum"] or Decimal("0")
+                b["transactions"] += r["txn"]
+
         # "Unassigned" sorts last; the rest alphabetical so Terminal 1..N
         # read in order.
         by_terminal = sorted(
@@ -4675,7 +4703,8 @@ class RevenueViewSet(viewsets.ViewSet):
                     "staff_names": sorted(b["staff_names"]),
                     "pos": float(b["pos"]),
                     "tuition": float(b["tuition"]),
-                    "total": float(b["pos"] + b["tuition"]),
+                    "general": float(b["general"]),
+                    "total": float(b["pos"] + b["tuition"] + b["general"]),
                     "transactions": b["transactions"],
                 }
                 for b in buckets.values()
@@ -4718,7 +4747,19 @@ class RevenueViewSet(viewsets.ViewSet):
                 "by_level": level_breakdown,
                 # Cross-terminal aggregation is admin-only data: a cashier
                 # login must not learn the takings of other registers.
-                "by_terminal": by_terminal if request.user.is_superuser else [],
+                # Staff must not learn other registers' takings, but they do
+                # need their OWN terminal's row ( otherwise their Revenue page
+                # cards are permanently zero).
+                "by_terminal": (
+                    by_terminal if request.user.is_superuser
+                    else [
+                        t for t in by_terminal
+                        if t["terminal_name"] == (
+                            (lambda term: (term.name or term.device_id)
+                             if term else "Unassigned")(resolve_terminal(request))
+                        )
+                    ]
+                ),
                 "totals": {
                     "total_revenue": float(total_revenue),
                     "total_pos": float(total_pos),
