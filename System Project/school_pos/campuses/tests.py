@@ -536,3 +536,36 @@ class WalkInPaymentCampusTests(TestCase):
             self.request_for(self.both), {"student": student}
         )
         self.assertEqual(campus.pk, self.main.pk)
+
+
+class ChargeSettlementRevenueTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        from payments.models import Payment
+        cls.main = Campus.objects.get_or_create(
+            code="DEFAULT", defaults={"name": "Main", "address": "Main St."}
+        )[0]
+        cls.student = Student.objects.create(
+            lrn="500000000001", first_name="Revenue", last_name="Learner",
+            level_type="BUN", college_year="1", campus=cls.main,
+        )
+        Payment.objects.create(
+            student=cls.student, campus=cls.main, amount="1500",
+            payment_method="Cash", payment_type="Diploma", status="completed",
+            remarks="Settlement: Diploma x1", reference_number="REV-SETTLE-1",
+        )
+        cls.user = User.objects.create_superuser(
+            username="rev-settle", email="rs@example.test", password="pw"
+        )
+
+    def test_charge_settlement_appears_in_revenue(self):
+        client = APIClient(); client.force_authenticate(user=self.user)
+        data = client.get("/api/revenue/").data
+        self.assertEqual(data["totals"]["total_revenue"], 1500.0)
+        self.assertEqual(data["totals"]["total_general"], 1500.0)
+        self.assertEqual(
+            {x["code"]: x["total"] for x in data["by_campus"]}.get("DEFAULT"), 1500.0
+        )
+        self.assertEqual(
+            {x["level"]: x["total"] for x in data["by_level"]}.get("TESDA"), 1500.0
+        )

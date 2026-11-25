@@ -4214,10 +4214,15 @@ class RevenueViewSet(viewsets.ViewSet):
         # matched neither branch and vanished from Revenue entirely even though
         # the money was collected. They are recovered here, with the type parsed
         # back out of the free-text remarks ("Miscellaneous - Type - B Uniform").
+        # Every Payment row not attached to a POS sale is money actually
+        # collected: walk-ins, miscellaneous collections AND settlements of a
+        # StudentCharge (whose payment_type is the item name, e.g. "Diploma").
+        # Filtering by a fixed list of payment_types used to hide those
+        # settlements from Revenue and Staff Revenue. A Payment linked to a
+        # sale is already counted through Sale.amount_paid above, so it is
+        # deliberately excluded here to avoid double-counting.
         general_payments = Payment.objects.filter(
-            Q(payment_type__in=['Miscellaneous', 'Laboratory', 'Assessment', 'Other', 'Graduation'])
-            | Q(is_walk_in=True, sale__isnull=True)
-            | Q(payment_type__isnull=True, sale__isnull=True, is_walk_in=False)
+            sale__isnull=True
         ).select_related("student")
 
         # Reports honour the same campus boundary as the rest of the API.
