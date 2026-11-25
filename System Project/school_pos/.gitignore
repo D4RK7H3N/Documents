@@ -18,6 +18,9 @@ db.sqlite3
 staticfiles/
 media/
 
+# Database backups (never commit)
+backups/
+
 # Node
 node_modules/
 npm-debug.log
