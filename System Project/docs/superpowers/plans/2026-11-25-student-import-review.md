@@ -2,10 +2,10 @@
 
 Spec: `docs/superpowers/specs/2026-11-25-student-import-review-design.md`
 
-Environment note: this Linux workspace is a source checkout only — no Django
-venv here. Backend runtime tests must run on the Windows dev machine
-(`school_pos/.venv/Scripts/python.exe`), while syntax checks and the frontend
-build can run locally.
+Environment note: `school_pos/.venv` exists here (Linux) and a local Postgres
+accepts connections on 127.0.0.1:5432, so backend tests run locally with
+`school_pos/.venv/bin/python`. The Windows machine is only needed for the
+production Windows service restart, not for testing.
 
 ## Step 1 — Extract `school_pos/api/student_import.py`
 
