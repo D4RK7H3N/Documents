@@ -57,7 +57,7 @@ class TrackViewSet(viewsets.ModelViewSet):
         if is_active is not None:
             queryset = queryset.filter(is_active=is_active.lower() == "true")
 
-        return queryset.order_by("name")
+        return scope_queryset(queryset.order_by("name"), self.request.user)
 
     @action(detail=False, methods=["get"])
     def active(self, request):
