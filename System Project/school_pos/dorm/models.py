@@ -2,6 +2,7 @@ from django.db import models
 from django.core.exceptions import ValidationError
 from students.models import Student
 from campuses.defaults import default_campus_id
+from campuses.rules import CampusRulesModelMixin
 
 class DormBuilding(models.Model):
     """Represents a dormitory building"""
@@ -149,7 +150,7 @@ class DormAssignment(models.Model):
         ordering = ['-date_started']
 
 
-class DormPayment(models.Model):
+class DormPayment(CampusRulesModelMixin, models.Model):
     """Records dorm fee payments"""
     campus = models.ForeignKey("campuses.Campus", on_delete=models.PROTECT, default=default_campus_id, related_name="dorm_payments")
     PAYMENT_METHOD_CHOICES = [

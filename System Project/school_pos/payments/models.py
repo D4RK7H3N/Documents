@@ -2,9 +2,10 @@ from django.conf import settings
 from django.db import models
 from django.utils import timezone
 from campuses.defaults import default_campus_id
+from campuses.rules import CampusRulesModelMixin
 
 
-class Payment(models.Model):
+class Payment(CampusRulesModelMixin, models.Model):
     campus = models.ForeignKey("campuses.Campus", on_delete=models.PROTECT, default=default_campus_id, related_name="payments")
     PAYMENT_METHODS = [
         ('Cash', 'Cash'),

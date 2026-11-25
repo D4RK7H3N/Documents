@@ -19,6 +19,8 @@ from .serializers import (
 )
 
 from campuses.permissions import CampusScopedMixin, scope_queryset
+from campuses.rules import allowed_levels_for_request
+from campuses.levels import to_legacy_level
 
 
 class TrackViewSet(viewsets.ModelViewSet):
@@ -134,7 +136,11 @@ class StrandViewSet(CampusScopedMixin, viewsets.ModelViewSet):
         if is_active is not None:
             queryset = queryset.filter(is_active=is_active.lower() == "true")
 
-        return scope_queryset(queryset.order_by("track__name", "name"), self.request.user)
+        queryset = scope_queryset(queryset.order_by("track__name", "name"), self.request.user)
+        levels = allowed_levels_for_request(self.request)
+        if levels is not None:
+            queryset = queryset.filter(level__in=levels)
+        return queryset
 
     @action(detail=False, methods=["get"])
     def active(self, request):
@@ -297,7 +303,11 @@ class CourseViewSet(CampusScopedMixin, viewsets.ModelViewSet):
         if is_active is not None:
             queryset = queryset.filter(is_active=is_active.lower() == "true")
 
-        return scope_queryset(queryset.order_by("name"), self.request.user)
+        queryset = scope_queryset(queryset.order_by("name"), self.request.user)
+        levels = allowed_levels_for_request(self.request)
+        if levels is not None:
+            queryset = queryset.filter(level__in=levels)
+        return queryset
 
     @action(detail=False, methods=["get"])
     def active(self, request):
@@ -397,7 +407,11 @@ class SectionViewSet(CampusScopedMixin, viewsets.ModelViewSet):
         is_active = self.request.query_params.get("active", None)
         if is_active is not None:
             queryset = queryset.filter(is_active=is_active.lower() == "true")
-        return scope_queryset(queryset.order_by("level_type", "grade_year", "name"), self.request.user)
+        queryset = scope_queryset(queryset.order_by("level_type", "grade_year", "name"), self.request.user)
+        levels = allowed_levels_for_request(self.request)
+        if levels is not None:
+            queryset = queryset.filter(level_type__in=[to_legacy_level(x) for x in levels])
+        return queryset
 
     @action(detail=False, methods=["get"])
     def active(self, request):

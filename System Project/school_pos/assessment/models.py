@@ -4,6 +4,7 @@ from django.utils import timezone
 from students.models import Student
 from decimal import Decimal
 from campuses.defaults import default_campus_id
+from campuses.rules import CampusRulesModelMixin
 
 
 class AssessmentType(models.Model):
@@ -132,7 +133,7 @@ class StudentAssessment(models.Model):
         return float((paid / total) * 100)
 
 
-class AssessmentPayment(models.Model):
+class AssessmentPayment(CampusRulesModelMixin, models.Model):
     """
     Individual payment transaction for an assessment
     """

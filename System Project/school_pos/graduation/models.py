@@ -4,6 +4,7 @@ from django.utils import timezone
 from students.models import Student
 from decimal import Decimal
 from campuses.defaults import default_campus_id
+from campuses.rules import CampusRulesModelMixin
 
 
 class GraduationEvent(models.Model):
@@ -181,7 +182,7 @@ class StudentGraduation(models.Model):
         return self.payments.all().order_by('-payment_date')
 
 
-class GraduationPayment(models.Model):
+class GraduationPayment(CampusRulesModelMixin, models.Model):
     """Payment for graduation event"""
 
     campus = models.ForeignKey("campuses.Campus", on_delete=models.PROTECT, default=default_campus_id, related_name="graduation_payments")

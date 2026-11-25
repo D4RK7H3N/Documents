@@ -40,6 +40,7 @@ from payments.models import Payment
 from tracks.models import Adviser, Strand, Course, Section
 from school_pos.middleware import resolve_terminal
 from campuses.permissions import CampusScopedMixin, scope_queryset
+from campuses.rules import enforce_payment_campus, resolve_payment_campus, require_payment
 
 
 # Import helpers live in api.student_import, shared by the fast path and the
@@ -2264,6 +2265,11 @@ class SaleViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelViewSet
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         sale = serializer.save()
+        if sale.student_id:
+            sale.campus = enforce_payment_campus(request, sale.student, request.data)
+        else:
+            sale.campus = resolve_payment_campus(request, request.data)
+        sale.save(update_fields=["campus"])
         # Attribute the sale to the register (Electron X-Device-Id) and the
         # logged-in staff account. Done post-save because the create
         # serializer builds the row itself and does not accept extra fields;
@@ -2558,6 +2564,7 @@ class TuitionPaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.Mo
         with transaction.atomic():
             try:
                 student = Student.objects.select_for_update().get(id=student_id)
+                campus = enforce_payment_campus(request, student, request.data)
             except Student.DoesNotExist:
                 return Response(
                     {"error": "Student not found"}, status=status.HTTP_404_NOT_FOUND
@@ -2625,6 +2632,7 @@ class TuitionPaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.Mo
                     # failing the payment on the school's busiest day.
                     payment_kwargs = dict(
                         student=student,
+                        campus=campus,
                         amount=this_payment,
                         method=method,
                         reference_number=ref_number,
@@ -2714,6 +2722,7 @@ class TuitionPaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.Mo
 
             payment_kwargs = dict(
                 student=student,
+                campus=campus,
                 amount=amount,
                 method=method,
                 gcash_number=gcash_number or None,
@@ -3207,6 +3216,7 @@ class GraduationPaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets
 
         try:
             student_graduation = StudentGraduation.objects.get(id=student_graduation_id)
+            campus = enforce_payment_campus(request, student_graduation.student, request.data)
         except StudentGraduation.DoesNotExist:
             return Response(
                 {"error": "Student graduation record not found"},
@@ -3229,6 +3239,7 @@ class GraduationPaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets
 
         with transaction.atomic():
             payment = GraduationPayment.objects.create(
+                campus=campus,
                 student_graduation=student_graduation,
                 graduation_event=student_graduation.graduation_event,
                 student=student_graduation.student,
@@ -3511,9 +3522,11 @@ class AssessmentPaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets
             )
 
         # Store previous balance before payment
+        campus = enforce_payment_campus(request, assessment.student, request.data)
         previous_balance = float(assessment.balance)
 
         payment = AssessmentPayment.objects.create(
+            campus=campus,
             assessment=assessment,
             student=assessment.student,
             assessment_type=assessment.assessment_type,
@@ -3928,6 +3941,7 @@ class TourPaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.Model
             )
 
         payment = TourPayment.objects.create(
+            campus=enforce_payment_campus(request, enrollment.student, request.data),
             enrollment=enrollment,
             tour=enrollment.tour,
             student=enrollment.student,
@@ -5289,6 +5303,7 @@ class StudentChargeViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.Mod
 
         method = request.data.get("payment_method") or "Cash"
         Payment.objects.create(
+            campus=enforce_payment_campus(request, charge.student, request.data),
             student=charge.student,
             amount=amount,
             payment_method=method,

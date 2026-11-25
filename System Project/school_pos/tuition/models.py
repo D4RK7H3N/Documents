@@ -1,6 +1,7 @@
 from django.db import models
 from django.utils import timezone
 from campuses.defaults import default_campus_id
+from campuses.rules import CampusRulesModelMixin
 
 
 class TuitionFeeStructure(models.Model):
@@ -61,7 +62,7 @@ class TuitionBreakdown(models.Model):
         return f"Breakdown for {self.student} - {self.academic_year}"
 
 
-class TuitionPayment(models.Model):
+class TuitionPayment(CampusRulesModelMixin, models.Model):
     campus = models.ForeignKey("campuses.Campus", on_delete=models.PROTECT, default=default_campus_id, related_name="tuition_payments")
     METHOD_CHOICES = [
         ('Cash', 'Cash'),
