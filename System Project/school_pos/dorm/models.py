@@ -1,9 +1,11 @@
 from django.db import models
 from django.core.exceptions import ValidationError
 from students.models import Student
+from campuses.defaults import default_campus_id
 
 class DormBuilding(models.Model):
     """Represents a dormitory building"""
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.SET_NULL, null=True, blank=True, related_name="dorm_buildings")
     GENDER_CHOICES = [
         ('Male', 'Boys Dormitory'),
         ('Female', 'Girls Dormitory'),
@@ -37,6 +39,7 @@ class DormBuilding(models.Model):
 
 class DormRoom(models.Model):
     """Represents individual rooms in a dorm"""
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.SET_NULL, null=True, blank=True, related_name="dorm_rooms")
     ROOM_TYPE_CHOICES = [
         ('Single', 'Single'),
         ('Double', 'Double'),
@@ -88,6 +91,7 @@ class DormRoom(models.Model):
 
 class DormAssignment(models.Model):
     """Tracks student dorm assignments"""
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.SET_NULL, null=True, blank=True, related_name="dorm_assignments")
     STATUS_CHOICES = [
         ('Active', 'Active'),
         ('Completed', 'Completed'),
@@ -147,6 +151,7 @@ class DormAssignment(models.Model):
 
 class DormPayment(models.Model):
     """Records dorm fee payments"""
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.PROTECT, default=default_campus_id, related_name="dorm_payments")
     PAYMENT_METHOD_CHOICES = [
         ('Cash', 'Cash'),
         ('Bank Transfer', 'Bank Transfer'),

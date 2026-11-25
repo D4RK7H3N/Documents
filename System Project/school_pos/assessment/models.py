@@ -3,6 +3,7 @@ from django.db import models
 from django.utils import timezone
 from students.models import Student
 from decimal import Decimal
+from campuses.defaults import default_campus_id
 
 
 class AssessmentType(models.Model):
@@ -70,6 +71,7 @@ class StudentAssessment(models.Model):
     Individual student's assessment/fee assignment
     Links a student to a specific assessment type
     """
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.SET_NULL, null=True, blank=True, related_name="student_assessments")
     STATUS_CHOICES = [
         ('Pending', 'Pending Payment'),
         ('Partial', 'Partially Paid'),
@@ -134,6 +136,7 @@ class AssessmentPayment(models.Model):
     """
     Individual payment transaction for an assessment
     """
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.PROTECT, default=default_campus_id, related_name="assessment_payments")
     PAYMENT_METHOD_CHOICES = [
         ('Cash', 'Cash'),
         ('GCash', 'GCash'),

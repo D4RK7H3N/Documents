@@ -3,10 +3,12 @@ from django.db import models
 from django.utils import timezone
 from students.models import Student
 from decimal import Decimal
+from campuses.defaults import default_campus_id
 
 
 class EducationalTour(models.Model):
     """Educational Tour/Trip"""
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.SET_NULL, null=True, blank=True, related_name="educational_tours")
     TOUR_STATUS_CHOICES = [
         ('Planned', 'Planned'),
         ('Ongoing', 'Ongoing'),
@@ -72,6 +74,7 @@ class EducationalTour(models.Model):
 
 class TourEnrollment(models.Model):
     """Student enrollment in an educational tour"""
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.SET_NULL, null=True, blank=True, related_name="tour_enrollments")
     ENROLLMENT_STATUS_CHOICES = [
         ('Enrolled', 'Enrolled'),
         ('Partial', 'Partially Paid'),
@@ -133,6 +136,7 @@ class TourEnrollment(models.Model):
 
 class TourPayment(models.Model):
     """Payment for educational tour"""
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.PROTECT, default=default_campus_id, related_name="tour_payments")
     PAYMENT_METHOD_CHOICES = [
         ('Cash', 'Cash'),
         ('GCash', 'GCash'),

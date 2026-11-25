@@ -178,6 +178,7 @@ INSTALLED_APPS = [
     "rest_framework",
     "rest_framework.authtoken",
     "corsheaders",
+    "campuses",
     "api",
     "students",
     "staff",

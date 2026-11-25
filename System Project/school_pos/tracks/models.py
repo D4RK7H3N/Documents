@@ -1,4 +1,5 @@
 from django.db import models
+from campuses.defaults import default_campus_id
 
 
 class Track(models.Model):
@@ -37,6 +38,7 @@ class Track(models.Model):
 class Strand(models.Model):
     """Academic strand under a track (e.g., STEM, ABM, HUMSS under Academic Track)"""
 
+    level = models.CharField(max_length=10, choices=[("COLLEGE", "College"), ("TESDA", "TESDA / Bundled"), ("SHS", "Senior High School")], default="SHS")
     track = models.ForeignKey(Track, on_delete=models.CASCADE, related_name="strands")
     name = models.CharField(max_length=200)
     code = models.CharField(max_length=20)
@@ -74,6 +76,7 @@ class Strand(models.Model):
 class Course(models.Model):
     """College or Bundled course (e.g., BS Computer Science, BSBA)"""
 
+    level = models.CharField(max_length=10, choices=[("COLLEGE", "College"), ("TESDA", "TESDA / Bundled"), ("SHS", "Senior High School")], default="TESDA")
     LEVEL_TYPE_CHOICES = [
         ("COL", "College"),
         ("BUN", "Bundled"),
@@ -135,6 +138,7 @@ class Adviser(models.Model):
 class Section(models.Model):
     """Academic section (e.g., Section A, Section B, STEM-11A)"""
 
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.PROTECT, default=default_campus_id, related_name="sections")
     LEVEL_TYPE_CHOICES = [
         ("SHS", "Senior High School"),
         ("COL", "College"),
@@ -188,7 +192,7 @@ class Section(models.Model):
         ordering = ["level_type", "grade_year", "name"]
         verbose_name = "Section"
         verbose_name_plural = "Sections"
-        unique_together = ["name", "level_type", "grade_year"]
+        unique_together = ["campus", "name", "level_type", "grade_year"]
 
     def __str__(self):
         grade = f" - {self.grade_year}" if self.grade_year else ""

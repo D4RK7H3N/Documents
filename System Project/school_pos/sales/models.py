@@ -2,6 +2,7 @@ from django.conf import settings
 from django.db import models
 from django.utils import timezone
 from decimal import Decimal
+from campuses.defaults import default_campus_id
 
 
 class Terminal(models.Model):
@@ -13,6 +14,7 @@ class Terminal(models.Model):
     per register without touching any grand total.
     """
 
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.SET_NULL, null=True, blank=True, related_name="terminals")
     device_id = models.CharField(max_length=64, unique=True)
     name = models.CharField(max_length=100, blank=True)
     registered_at = models.DateTimeField(auto_now_add=True)
@@ -27,6 +29,7 @@ class Terminal(models.Model):
 
 
 class Sale(models.Model):
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.PROTECT, default=default_campus_id, related_name="sales")
     PAYMENT_STATUS_CHOICES = [
         ('paid', 'Fully Paid'),
         ('partial', 'Partially Paid'),
@@ -159,6 +162,7 @@ class Disbursement(models.Model):
     collection to arrive at the cash on hand.
     """
 
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.PROTECT, default=default_campus_id, related_name="disbursements")
     date = models.DateField(default=timezone.now, db_index=True)
     description = models.CharField(max_length=200)
     amount = models.DecimalField(max_digits=12, decimal_places=2)
@@ -189,6 +193,7 @@ class DailyCashReport(models.Model):
     printed report never changes afterwards.
     """
 
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.PROTECT, default=default_campus_id, related_name="daily_cash_reports")
     date = models.DateField(db_index=True)
     prepared_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -214,7 +219,7 @@ class DailyCashReport(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        unique_together = ["prepared_by", "date"]
+        unique_together = ["campus", "prepared_by", "date"]
         ordering = ["-date"]
 
     def __str__(self):

@@ -3,11 +3,13 @@ from django.db import models
 from django.utils import timezone
 from students.models import Student
 from decimal import Decimal
+from campuses.defaults import default_campus_id
 
 
 class GraduationEvent(models.Model):
     """Graduation event/event details"""
 
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.SET_NULL, null=True, blank=True, related_name="graduation_events")
     STATUS_CHOICES = [
         ('Planning', 'Planning'),
         ('Registration', 'Registration Open'),
@@ -91,6 +93,7 @@ class GraduationEvent(models.Model):
 class StudentGraduation(models.Model):
     """Student enrollment/participation in a graduation event"""
 
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.SET_NULL, null=True, blank=True, related_name="student_graduations")
     STATUS_CHOICES = [
         ('Registered', 'Registered'),
         ('Partial', 'Partially Paid'),
@@ -181,6 +184,7 @@ class StudentGraduation(models.Model):
 class GraduationPayment(models.Model):
     """Payment for graduation event"""
 
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.PROTECT, default=default_campus_id, related_name="graduation_payments")
     PAYMENT_METHOD_CHOICES = [
         ('Cash', 'Cash'),
         ('GCash', 'GCash'),
