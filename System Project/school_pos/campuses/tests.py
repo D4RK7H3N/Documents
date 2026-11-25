@@ -525,3 +525,14 @@ class WalkInPaymentCampusTests(TestCase):
             "campus": self.amparo.pk,
         }, format="json")
         self.assertEqual(response.status_code, 201, str(response.data))
+
+    def test_student_linked_payment_uses_student_campus(self):
+        from campuses.rules import resolve_payment_campus
+        student = Student.objects.create(
+            lrn="400000000009", first_name="Linked", last_name="Learner",
+            level_type="BUN", college_year="1", campus=self.main,
+        )
+        campus = resolve_payment_campus(
+            self.request_for(self.both), {"student": student}
+        )
+        self.assertEqual(campus.pk, self.main.pk)

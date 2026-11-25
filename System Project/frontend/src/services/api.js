@@ -78,7 +78,18 @@ apiClient.interceptors.request.use(
     // GETs use ?campus; writes carry it in the body so payment/enrollment
     // validation can check the campus's level permissions.
     const campusId = getActiveCampusId()
-    if (campusId && !config.url?.includes('/api/auth/login/')) {
+    // Student-linked payments already know the student's campus; the global
+    // header selection is for reports/imports and must not override it.
+    // Walk-ins have no student, so they still use the selector (or require
+    // an explicit campus for multi-campus users).
+    const studentKeys = ['student', 'student_id', 'enrollment_id',
+      'student_graduation_id', 'assessment_id']
+    const payload = config.data
+    const studentLinked =
+      /\/api\/charges\/\d+\/pay\//.test(config.url || '') ||
+      (payload && typeof payload === 'object' && !(payload instanceof FormData) &&
+        studentKeys.some(k => k in payload))
+    if (campusId && !studentLinked && !config.url?.includes('/api/auth/login/')) {
       if (!config.method || config.method.toLowerCase() === 'get') {
         config.params = { ...(config.params || {}), campus: campusId }
       } else if (config.data instanceof FormData) {

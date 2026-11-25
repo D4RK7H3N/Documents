@@ -687,7 +687,16 @@ const loadTransactions = useCallback(async (forStudentId) => {
       }
       loadTransactions()
     } catch (err) {
-      showToast(err?.response?.data?.error || err?.response?.data?.detail || 'Payment failed', 'error')
+      // DRF field errors (e.g. {"campus": "Amparo is not permitted ..."})
+      // must reach the cashier — a generic "Payment failed" hides the fix.
+      const body = err?.response?.data
+      const detail = typeof body === 'string' ? body
+        : Array.isArray(body) ? body.map(e => typeof e === 'string' ? e : JSON.stringify(e)).join(' ')
+        : body && typeof body === 'object'
+          ? Object.entries(body).map(([field, value]) =>
+              `${field}: ${Array.isArray(value) ? value.join(' ') : value}`).join(' ')
+          : ''
+      showToast(detail || err?.message || 'Payment failed', 'error')
     } finally {
       setProcessing(false)
     }
