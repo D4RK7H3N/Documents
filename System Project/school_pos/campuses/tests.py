@@ -1,5 +1,6 @@
 """Campus scoping tests (step 3)."""
 from django.contrib.auth.models import User
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from rest_framework.test import APIClient
 
@@ -314,3 +315,105 @@ class CampusEndpointTests(TestCase):
         rows = data.get("results", data)
         self.assertEqual([r["code"] for r in rows], ["DEFAULT"])
         self.assertIn("TESDA", [level["level"] for level in rows[0]["levels"]])
+
+
+class ImporterCampusTests(TestCase):
+    CSV = (
+        "Student Name,First Name,Last Name,Section,Grade Level,Level Type\n"
+        '"Dela Cruz, Juan",Juan,Dela Cruz,TEST-IMPORT-SEC,Grade 11,SHS\n'
+    )
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.main = Campus.objects.get_or_create(
+            code="DEFAULT", defaults={"name": "Main", "address": "Main St."}
+        )[0]
+        cls.amparo = Campus.objects.get_or_create(
+            code="AMPARO", defaults={"name": "Amparo", "address": "Amparo St."}
+        )[0]
+        # The migration-created default campus has every level permitted; this
+        # test needs Main to be COLLEGE/TESDA only.
+        CampusLevel.objects.filter(campus=cls.main, level="SHS").delete()
+        CampusLevel.objects.get_or_create(
+            campus=cls.main, level="COLLEGE", defaults={"can_enroll": True}
+        )
+        CampusLevel.objects.get_or_create(
+            campus=cls.main, level="TESDA", defaults={"can_enroll": True}
+        )
+        CampusLevel.objects.get_or_create(
+            campus=cls.amparo, level="SHS", defaults={"can_enroll": True}
+        )
+        cls.superuser = User.objects.create_superuser(
+            username="import-super", email="is@example.test", password="pw"
+        )
+        cls.staff_main = User.objects.create_user(
+            username="import-main", email="im@example.test", password="pw", is_staff=True
+        )
+        profile, _ = StaffProfile.objects.get_or_create(user=cls.staff_main)
+        profile.campuses.add(cls.main)
+
+    def client_for(self, user):
+        client = APIClient(); client.force_authenticate(user=user)
+        return client
+
+    def preview(self, client, campus_id):
+        upload = SimpleUploadedFile(
+            "shs.csv", self.CSV.encode("utf-8"), content_type="text/csv"
+        )
+        return client.post(
+            "/api/students/bulk_upload/preview/", {"file": upload, "campus": campus_id}
+        )
+
+    def commit(self, client, preview_body, campus_id):
+        return client.post("/api/students/bulk_upload/commit/", {
+            "campus": campus_id,
+            "records": [
+                {"sheet": r["sheet"], "row": r["row"], "values": r["values"]}
+                for r in preview_body["records"]
+            ],
+        }, format="json")
+
+    def test_preview_flags_disallowed_level(self):
+        data = self.preview(self.client_for(self.superuser), self.main.pk).data
+        self.assertTrue(data["success"])
+        issues = [i for r in data["records"] for i in r["issues"]]
+        bad = [i for i in issues if i["code"] == "enrollment_not_allowed"]
+        self.assertTrue(bad)
+        self.assertIn(self.main.name, bad[0]["message"])
+        self.assertIn("shs", bad[0]["message"].lower())
+
+    def test_preview_at_allowed_campus_has_no_enrollment_issue(self):
+        data = self.preview(self.client_for(self.superuser), self.amparo.pk).data
+        issues = [i["code"] for r in data["records"] for i in r["issues"]]
+        self.assertNotIn("enrollment_not_allowed", issues)
+        self.assertEqual(
+            {str(r["values"]["campus"]) for r in data["records"]}, {str(self.amparo.pk)}
+        )
+
+    def test_scoped_user_cannot_import_into_other_campus(self):
+        response = self.preview(self.client_for(self.staff_main), self.amparo.pk)
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("not allowed", str(response.data))
+
+    def test_commit_sets_campus_and_reimport_stays_there(self):
+        from students.models import Student
+
+        client = self.client_for(self.superuser)
+        preview_body = self.preview(client, self.amparo.pk).data
+        result = self.commit(client, preview_body, self.amparo.pk).data
+        created = Student.objects.filter(last_name="Dela Cruz", first_name="Juan")
+        self.assertEqual(created.count(), 1)
+        self.assertEqual(created.first().campus_id, self.amparo.pk)
+        # Re-import the same sheet: same student, same campus.
+        again = self.preview(client, self.amparo.pk).data
+        self.commit(client, again, self.amparo.pk)
+        self.assertEqual(created.count(), 1)
+        self.assertEqual(created.first().campus_id, self.amparo.pk)
+
+    def test_commit_rejects_disallowed_campus(self):
+        from students.models import Student
+
+        client = self.client_for(self.superuser)
+        preview_body = self.preview(client, self.main.pk).data
+        self.commit(client, preview_body, self.main.pk)
+        self.assertFalse(Student.objects.filter(last_name="Dela Cruz").exists())

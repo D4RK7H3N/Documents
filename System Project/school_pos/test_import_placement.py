@@ -59,7 +59,8 @@ def main():
             with override_settings(ALLOWED_HOSTS=hosts):
                 with transaction.atomic():
                     response = client.post(
-                        "/api/students/bulk_upload/", {"file": upload}
+                        "/api/students/bulk_upload/",
+                            {"file": upload, "campus": os.getenv("IMPORT_CAMPUS", "AMPARO")}
                     )
                     body = response.data if hasattr(response, "data") else {}
                     counts = list(

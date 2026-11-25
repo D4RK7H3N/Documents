@@ -39,8 +39,12 @@ from graduation.models import GraduationEvent, StudentGraduation, GraduationPaym
 from payments.models import Payment
 from tracks.models import Adviser, Strand, Course, Section
 from school_pos.middleware import resolve_terminal
-from campuses.permissions import CampusScopedMixin, campus_ids_for_request, scope_queryset
-from campuses.rules import enforce_payment_campus, resolve_payment_campus, require_payment
+from campuses.permissions import (
+    CampusScopedMixin, allowed_campus_ids, campus_ids_for_request, scope_queryset,
+)
+from campuses.rules import (
+    enforce_payment_campus, find_campus, require_payment, resolve_payment_campus,
+)
 from campuses.levels import to_campus_level
 
 
@@ -1727,10 +1731,36 @@ class StudentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelView
             _BULK_IMPORT_PROGRESS[progress_id] = entry
         return progress_id, entry
 
+    @staticmethod
+    def _import_campus(request):
+        """Every import needs an explicit campus the caller may use."""
+        value = request.data.get("campus")
+        if value in (None, ""):
+            return None, Response(
+                {"success": False, "error": "campus is required for import."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        campus = find_campus(value)
+        if campus is None:
+            return None, Response(
+                {"success": False, "error": "Unknown campus."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if campus.pk not in allowed_campus_ids(request.user):
+            return None, Response(
+                {"success": False,
+                 "error": "You are not allowed to import into campus %s." % campus.name},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return campus, None
+
     @action(detail=False, methods=["post"], url_path="bulk_upload/preview")
     def preview_upload(self, request):
         """Parse a spreadsheet and return what was understood. Writes nothing."""
         file, error = self._upload_file(request)
+        if error:
+            return error
+        campus, error = self._import_campus(request)
         if error:
             return error
         try:
@@ -1740,7 +1770,7 @@ class StudentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelView
                     {"success": False, "error": "The file is empty."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-            preview = build_preview(sheets, file.name)
+            preview = build_preview(sheets, file.name, campus=campus)
             preview["success"] = True
             preview["message"] = "Review the students below before importing."
             return Response(preview)
@@ -1779,7 +1809,10 @@ class StudentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelView
             })
         _, entry = self._progress_entry(request, len(cleaned))
         try:
-            summary = commit_records(cleaned, progress=entry)
+            summary = commit_records(
+                cleaned, progress=entry,
+                campus_ids=allowed_campus_ids(request.user),
+            )
             if entry is not None:
                 entry["finished"] = True
                 entry["summary"] = {
@@ -1801,6 +1834,9 @@ class StudentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelView
         file, error = self._upload_file(request)
         if error:
             return error
+        campus, error = self._import_campus(request)
+        if error:
+            return error
         try:
             sheets = read_sheets(file.read(), file.name)
             if not sheets or not any(sheet.get("rows") for sheet in sheets):
@@ -1809,10 +1845,13 @@ class StudentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelView
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             sheet = sheets[0]
-            preview = extract_records(sheet, file.name)
+            preview = extract_records(sheet, file.name, campus=campus)
             records = preview["records"]
             _, entry = self._progress_entry(request, len(records))
-            summary = commit_records(records, progress=entry)
+            summary = commit_records(
+                records, progress=entry,
+                campus_ids=allowed_campus_ids(request.user),
+            )
             if entry is not None:
                 entry["finished"] = True
                 entry["summary"] = {

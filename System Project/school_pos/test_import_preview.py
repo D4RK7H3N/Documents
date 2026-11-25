@@ -34,7 +34,8 @@ def preview(client, path, hosts):
     )
     with override_settings(ALLOWED_HOSTS=hosts):
         response = client.post(
-            "/api/students/bulk_upload/preview/", {"file": upload}
+            "/api/students/bulk_upload/preview/",
+            {"file": upload, "campus": os.getenv("IMPORT_CAMPUS", "AMPARO")}
         )
     body = response.data if hasattr(response, "data") else {}
     return response.status_code, body

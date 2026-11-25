@@ -27,9 +27,14 @@ import re
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import Sum
 from django.utils import timezone
 from openpyxl import load_workbook
+
+from campuses.levels import to_campus_level
+from campuses.models import Campus
+from campuses.rules import find_campus, require_enrollment
 
 from students.models import Student
 from tracks.models import Course, Section, Strand
@@ -44,7 +49,7 @@ RECORD_FIELDS = (
     "address", "contact_number", "guardian_name", "guardian_contact",
     "guardian_address", "level_type", "grade_level", "enrollment_status",
     "strand", "course", "section", "school_year", "tuition", "amount_paid",
-    "payment_method",
+    "payment_method", "campus",
 )
 
 NAME_ALIASES = (
@@ -701,7 +706,7 @@ def _issue(field, code, message):
     return {"field": field, "code": code, "message": message}
 
 
-def validate(values, defaults):
+def validate(values, defaults, campus=None):
     issues = []
     lrn = clean_lrn(values.get("lrn"))
     if not lrn or lrn.startswith("0"):
@@ -718,6 +723,14 @@ def validate(values, defaults):
     if not values.get("section"):
         issues.append(_issue("section", "unmatched_section",
                              "No section could be identified for this row."))
+    level = to_campus_level(values.get("level_type"))
+    if campus is not None and level:
+        try:
+            require_enrollment(campus, level, error_class=DjangoValidationError)
+        except DjangoValidationError as exc:
+            message = exc.messages[0] if getattr(exc, "messages", None) else str(exc)
+            issues.append(_issue("campus", "enrollment_not_allowed",
+                                 "Campus %s: %s" % (campus.name, message)))
     if not values.get("address"):
         issues.append(_issue("address", "missing_address",
                              "The sheet has no address for this student."))
@@ -727,7 +740,7 @@ def validate(values, defaults):
     return issues
 
 
-def extract_records(sheet, filename, hmap=None, defaults=None):
+def extract_records(sheet, filename, hmap=None, defaults=None, campus=None):
     """Build preview records for one sheet. JSON-safe (no model instances)."""
     rows = sheet.get("rows") or []
     header_index, headers = detect_header_row(rows)
@@ -792,6 +805,7 @@ def extract_records(sheet, filename, hmap=None, defaults=None):
             "tuition": _display(_value(cells, hmap.get("tuition", ""), "tuition")),
             "amount_paid": _display(_value(cells, hmap.get("amount_paid", ""), "amount paid")),
             "payment_method": _display(_value(cells, hmap.get("payment_method", ""), "payment method")),
+            "campus": str(campus.pk) if campus is not None else "",
         }
         if not values["enrollment_status"]:
             values["enrollment_status"] = "New"
@@ -800,7 +814,7 @@ def extract_records(sheet, filename, hmap=None, defaults=None):
         if not values["lrn"]:
             values["lrn"] = placeholder_lrn(last, first, values["dob"])
 
-        issues = validate(values, defaults)
+        issues = validate(values, defaults, campus)
         if ((strand_raw or course_raw)
                 and not match_strand(strand_raw) and not match_course(strand_raw)
                 and not match_course(course_raw)):
@@ -833,7 +847,7 @@ def extract_records(sheet, filename, hmap=None, defaults=None):
     }
 
 
-def build_preview(sheets, filename):
+def build_preview(sheets, filename, campus=None):
     """Preview every sheet in an uploaded file. No database writes."""
     result = {"sheets": [], "records": [], "totals": {"sheets": 0, "records": 0, "issues": 0}}
     for sheet in sheets:
@@ -846,7 +860,7 @@ def build_preview(sheets, filename):
                 "name_column": None, "duplicate_name_columns": [], "record_count": 0,
             })
             continue
-        preview = extract_records(sheet, filename)
+        preview = extract_records(sheet, filename, campus=campus)
         summary = {k: v for k, v in preview.items() if k != "records"}
         summary["record_count"] = len(preview["records"])
         result["sheets"].append(summary)
@@ -860,7 +874,7 @@ def build_preview(sheets, filename):
 # ---------------------------------------------------------------------------
 # 6. Commit reviewed records (the original create/update behaviour).
 # ---------------------------------------------------------------------------
-def commit_records(records, progress=None):
+def commit_records(records, progress=None, campus_ids=None):
     """Create/update students from reviewed rows; return the diagnostics dict."""
     created_count = 0
     updated_count = 0
@@ -881,11 +895,27 @@ def commit_records(records, progress=None):
     rows_placed_by_file = 0
     school_year = current_school_year()
 
+    allowed_campuses = set(campus_ids or [])
     total = max(1, len(records))
     for row_num, record in enumerate(records, start=2):
         try:
             values = record.get("values") or {}
             sheet_name = record.get("sheet", "")
+            campus = find_campus(values.get("campus"))
+            if campus is None:
+                errors.append("Row %d: campus is required for import." % row_num)
+                continue
+            if campus.pk not in allowed_campuses:
+                errors.append("Row %d: you are not allowed to import into campus %s." %
+                              (row_num, campus.name))
+                continue
+            row_level = to_campus_level(values.get("level_type"))
+            try:
+                require_enrollment(campus, row_level, error_class=DjangoValidationError)
+            except DjangoValidationError as exc:
+                message = exc.messages[0] if getattr(exc, "messages", None) else str(exc)
+                errors.append("Row %d: Campus %s: %s" % (row_num, campus.name, message))
+                continue
             lrn = clean_lrn(values.get("lrn"))
             first_name = str(values.get("first_name") or "").strip()
             middle_name = str(values.get("middle_name") or "").strip()
@@ -1039,6 +1069,7 @@ def commit_records(records, progress=None):
                 course_obj = None
 
             provided = {
+                "campus": campus,
                 "first_name": first_name,
                 "last_name": last_name,
                 "middle_name": middle_name,
