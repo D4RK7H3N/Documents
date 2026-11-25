@@ -127,7 +127,7 @@ html, body { margin: 0 !important; padding: 0 !important; background: #fff !impo
  * Electron print window needs no Tailwind.)
  * ------------------------------------------------------------------------- */
 
-export function buildReceiptHtml(receipt, config, printLogo) {
+export function buildReceiptHtml(receipt, config, printLogo, campus) {
   if (!receipt) return ''
   const peso = receiptPeso
   const row = (label, value, mono) =>
@@ -179,6 +179,8 @@ export function buildReceiptHtml(receipt, config, printLogo) {
     (printLogo ? `<img class="logo" src="${esc(printLogo)}" alt="" />` : '') +
     `<div class="school">${esc(config?.school_name || 'School Management System')}</div>` +
     (config?.full_address ? `<div class="sub">${esc(config.full_address)}</div>` : '') +
+    (campus?.name ? `<div class="sub">${esc(campus.name)}</div>` : '') +
+    (campus?.address ? `<div class="sub">${esc(campus.address)}</div>` : '') +
     (config?.contact_info ? `<div class="sub">${esc(config.contact_info)}</div>` : '') +
     `<div class="title">${esc(config?.receipt_header_text?.trim() || 'OFFICIAL RECEIPT')}</div>`
 

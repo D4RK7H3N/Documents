@@ -1,6 +1,7 @@
 import axios from 'axios'
 import { startRequestLoading, endRequestLoading } from '../context/LoadingContext'
 import { storage } from './storage'
+import { getActiveCampusId } from './activeCampus'
 
 // Single API client: the browser only ever talks to the current origin's
 // /api/* paths (https://sms.darkzhub.asia/api/* in production). The vite dev
@@ -71,6 +72,19 @@ apiClient.interceptors.request.use(
       const token = await storage.get('authToken')
       if (token) {
         config.headers.Authorization = `Token ${token}`
+      }
+    }
+    // The header selector chooses the campus every request is scoped to.
+    // GETs use ?campus; writes carry it in the body so payment/enrollment
+    // validation can check the campus's level permissions.
+    const campusId = getActiveCampusId()
+    if (campusId && !config.url?.includes('/api/auth/login/')) {
+      if (!config.method || config.method.toLowerCase() === 'get') {
+        config.params = { ...(config.params || {}), campus: campusId }
+      } else if (config.data instanceof FormData) {
+        if (!config.data.has('campus')) config.data.append('campus', campusId)
+      } else if (config.data && typeof config.data === 'object') {
+        config.data = { ...config.data, campus: campusId }
       }
     }
     return config
@@ -189,6 +203,10 @@ apiClient.interceptors.response.use((response) => {
 })
 
 // Auth APIs (return full response for AuthContext compatibility)
+export const campusAPI = {
+  list: () => data(apiClient.get('/api/campuses/')),
+}
+
 export const authAPI = {
   login: (username, password) => apiClient.post('/api/auth/login/', { username, password }),
   logout: async () => {

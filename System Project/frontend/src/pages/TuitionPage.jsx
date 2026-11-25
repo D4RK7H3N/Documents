@@ -13,6 +13,7 @@ import {
 import PesoSign from '../components/PesoSign'
 import { isElectron, printHtml, printNode, buildReceiptHtml } from '../utils/printDocument'
 import { terminalAPI } from '../services/api'
+import { useCampus } from '../context/CampusContext'
 import { ITEMS_PER_PAGE } from '../constants/list'
 
 
@@ -32,6 +33,7 @@ const schoolYears = () => {
 
 export default function TuitionPage() {
   const { config: schoolConfig, printLogo } = useSchoolConfig()
+  const { campus } = useCampus()
   const [loading, setLoading] = useState(true)
   const [tuitionRecords, setTuitionRecords] = useState([])
   const [filteredTuition, setFilteredTuition] = useState([])
@@ -165,7 +167,8 @@ export default function TuitionPage() {
               method: receiptData.payment_method,
             },
             tuitionPrintConfig,
-            printLogo
+            printLogo,
+            campus
           ),
           { pageSize: 'receipt', title: 'Official Receipt' }
         )

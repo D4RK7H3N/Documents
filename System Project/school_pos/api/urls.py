@@ -30,8 +30,10 @@ from .views import (
 )
 from tracks.views import TrackViewSet, StrandViewSet, CourseViewSet, SectionViewSet
 from dropouts.views import DropoutViewSet
+from campuses.views import CampusViewSet
 
 router = DefaultRouter()
+router.register(r"campuses", CampusViewSet, basename="campuses")
 router.register(r"auth", LoginViewSet, basename="auth")
 router.register(r"students", StudentViewSet, basename="students")
 router.register(r"documents", StudentDocumentViewSet, basename="documents")

@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom/client'
 import { HashRouter } from 'react-router-dom'
 import App from './App'
 import { AuthProvider } from './context/AuthContext'
+import { CampusProvider } from './context/CampusContext'
 import { ThemeProvider } from './context/ThemeContext'
 import { LoadingProvider } from './context/LoadingContext'
 import { SchoolConfigProvider } from './contexts/SchoolConfigContext'
@@ -17,9 +18,11 @@ ReactDOM.createRoot(document.getElementById('root')).render(
       <HashRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
         <NotificationProvider>
           <AuthProvider>
-            <SchoolConfigProvider>
-              <App />
-            </SchoolConfigProvider>
+            <CampusProvider>
+              <SchoolConfigProvider>
+                <App />
+              </SchoolConfigProvider>
+            </CampusProvider>
           </AuthProvider>
         </NotificationProvider>
       </HashRouter>

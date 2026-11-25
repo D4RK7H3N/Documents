@@ -276,3 +276,41 @@ class CampusReportTests(TestCase):
         self.assertEqual(data["total_students"], 1)
         data = self.client_for(self.superuser).get("/api/students/statistics/").data
         self.assertEqual(data["total_students"], 2)
+
+
+class CampusEndpointTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.main, _ = Campus.objects.get_or_create(
+            code="DEFAULT", defaults={"name": "Main", "address": "Main St."}
+        )
+        cls.amparo, _ = Campus.objects.get_or_create(
+            code="AMPARO", defaults={"name": "Amparo", "address": "Amparo St."}
+        )
+        CampusLevel.objects.get_or_create(
+            campus=cls.main, level="TESDA", defaults={"can_enroll": True}
+        )
+        CampusLevel.objects.get_or_create(
+            campus=cls.amparo, level="SHS", defaults={"can_enroll": True}
+        )
+        cls.superuser = User.objects.create_superuser(
+            username="campus-super", email="cs@example.test", password="pw"
+        )
+        cls.staff_main = User.objects.create_user(
+            username="campus-main", email="cm@example.test", password="pw", is_staff=True
+        )
+        profile, _ = StaffProfile.objects.get_or_create(user=cls.staff_main)
+        profile.campuses.add(cls.main)
+
+    def test_campus_list_is_scoped(self):
+        client = APIClient(); client.force_authenticate(user=self.superuser)
+        super_data = client.get("/api/campuses/").data
+        super_data = super_data.get("results", super_data)
+        super_codes = {r["code"] for r in super_data}
+        self.assertIn("DEFAULT", super_codes)
+        self.assertIn("AMPARO", super_codes)
+        client = APIClient(); client.force_authenticate(user=self.staff_main)
+        data = client.get("/api/campuses/").data
+        rows = data.get("results", data)
+        self.assertEqual([r["code"] for r in rows], ["DEFAULT"])
+        self.assertIn("TESDA", [level["level"] for level in rows[0]["levels"]])
