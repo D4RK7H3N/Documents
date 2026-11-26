@@ -1,7 +1,7 @@
 """Campus scoping tests (step 3)."""
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from campuses.models import Campus, CampusLevel
@@ -584,3 +584,22 @@ class ChargeSettlementRevenueTests(TestCase):
         rows = [r for r in data["revenue"] if r["customer"] == "Revenue Learner"]
         self.assertEqual(len(rows), 1)
         self.assertIn("terminal", rows[0])
+
+
+class StaffAdminCspTests(TestCase):
+    def test_admin_fonts_are_local_and_csp_allows_font_stylesheets(self):
+        from django.test import Client
+        from django.conf import settings
+
+        user = User.objects.create_superuser(
+            username="csp-super", email="csp@example.test", password="pw"
+        )
+        client = Client(); client.force_login(user)
+        with override_settings(ALLOWED_HOSTS=list(settings.ALLOWED_HOSTS) + ["testserver"]):
+            response = client.get("/admin/")
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("fonts.googleapis.com", response.content.decode("utf-8", "replace"))
+        self.assertIn(
+            "https://fonts.googleapis.com",
+            response.headers["Content-Security-Policy"],
+        )

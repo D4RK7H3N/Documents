@@ -130,7 +130,9 @@ JAZZMIN_SETTINGS = {
     "default_icon_parents": "fas fa-folder",
     "default_icon_children": "fas fa-circle",
     "related_modal_active": True,
-    "use_google_fonts_cdn": True,
+    # The strict staff CSP does not allow third-party stylesheets. Jazzmin's
+    # local/bundled fonts are sufficient for the admin portal.
+    "use_google_fonts_cdn": False,
     "changeform_format": "horizontal_tabs",
 }
 
