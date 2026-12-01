@@ -13,6 +13,10 @@ from payments.models import Payment, StudentCharge
 from sales.models import Disbursement, DailyCashReport
 from decimal import Decimal, DecimalException
 
+from campuses.rules import (
+    CampusPaymentValidationMixin, find_campus, require_enrollment, to_campus_level,
+)
+
 
 class StudentEnrollmentSerializer(serializers.ModelSerializer):
     """Student enrollment status serialized field"""
@@ -118,7 +122,7 @@ class StudentGraduationSerializer(serializers.ModelSerializer):
         return obj.graduation_event.venue
 
 
-class GraduationPaymentSerializer(serializers.ModelSerializer):
+class GraduationPaymentSerializer(CampusPaymentValidationMixin, serializers.ModelSerializer):
     """Serializer for GraduationPayment model"""
 
     student_name = serializers.SerializerMethodField()
@@ -127,6 +131,7 @@ class GraduationPaymentSerializer(serializers.ModelSerializer):
     class Meta:
         model = GraduationPayment
         fields = [
+            "campus",
             "id", "student", "graduation_event", "amount",
             "method", "reference_number", "gcash_number",
             "remarks", "payment_date", "created_at",
@@ -143,6 +148,20 @@ class GraduationPaymentSerializer(serializers.ModelSerializer):
 
 
 class StudentSerializer(serializers.ModelSerializer):
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        campus = attrs.get("campus")
+        if campus is None and self.instance is not None:
+            campus = self.instance.campus
+        if campus is None:
+            from campuses.defaults import default_campus_id
+            campus = find_campus(default_campus_id())
+        level = to_campus_level(
+            attrs.get("level_type") or getattr(self.instance, "level_type", None)
+        )
+        require_enrollment(campus, level, error_class=serializers.ValidationError)
+        return attrs
+
     # Computed fields for frontend compatibility
     tuition_fee = serializers.SerializerMethodField()
     balance = serializers.SerializerMethodField()
@@ -196,6 +215,7 @@ class StudentSerializer(serializers.ModelSerializer):
     class Meta:
         model = Student
         fields = [
+            "campus",
             "id",
             "lrn",
             "student_id",
@@ -838,7 +858,7 @@ class DormAssignmentSerializer(serializers.ModelSerializer):
         return f"{obj.student.last_name}, {obj.student.first_name}"
 
 
-class DormPaymentSerializer(serializers.ModelSerializer):
+class DormPaymentSerializer(CampusPaymentValidationMixin, serializers.ModelSerializer):
     student_name = serializers.SerializerMethodField()
     assignment_id = serializers.IntegerField(source="assignment.id", read_only=True)
     room_number = serializers.CharField(
@@ -851,6 +871,7 @@ class DormPaymentSerializer(serializers.ModelSerializer):
     class Meta:
         model = DormPayment
         fields = [
+            "campus",
             "id",
             "assignment",
             "assignment_id",
@@ -960,7 +981,8 @@ class SaleSerializer(serializers.ModelSerializer):
         return float(obj.balance)
 
 
-class SaleCreateSerializer(serializers.Serializer):
+class SaleCreateSerializer(CampusPaymentValidationMixin, serializers.Serializer):
+    campus = serializers.IntegerField(required=False, allow_null=True)
     """Serializer for creating sales with items"""
 
     student_id = serializers.IntegerField(required=False, allow_null=True)
@@ -1125,7 +1147,7 @@ class SalePaymentSerializer(serializers.Serializer):
     )
 
 
-class TuitionPaymentSerializer(serializers.ModelSerializer):
+class TuitionPaymentSerializer(CampusPaymentValidationMixin, serializers.ModelSerializer):
     """Serializer for individual tuition payments"""
 
     student_name = serializers.SerializerMethodField()
@@ -1153,6 +1175,7 @@ class TuitionPaymentSerializer(serializers.ModelSerializer):
     class Meta:
         model = TuitionPayment
         fields = [
+            "campus",
             "id",
             "student",
             "student_id",
@@ -1287,7 +1310,7 @@ class StudentAssessmentSerializer(serializers.ModelSerializer):
         return obj.get_payment_progress()
 
 
-class AssessmentPaymentSerializer(serializers.ModelSerializer):
+class AssessmentPaymentSerializer(CampusPaymentValidationMixin, serializers.ModelSerializer):
     """Serializer for assessment payments"""
 
     student_name = serializers.SerializerMethodField()
@@ -1301,6 +1324,7 @@ class AssessmentPaymentSerializer(serializers.ModelSerializer):
     class Meta:
         model = AssessmentPayment
         fields = [
+            "campus",
             "id",
             "assessment",
             "student",
@@ -1421,7 +1445,7 @@ class TourEnrollmentSerializer(serializers.ModelSerializer):
         return obj.get_payment_progress()
 
 
-class TourPaymentSerializer(serializers.ModelSerializer):
+class TourPaymentSerializer(CampusPaymentValidationMixin, serializers.ModelSerializer):
     """Serializer for tour payments"""
 
     student_name = serializers.SerializerMethodField()
@@ -1430,6 +1454,7 @@ class TourPaymentSerializer(serializers.ModelSerializer):
     class Meta:
         model = TourPayment
         fields = [
+            "campus",
             "id",
             "enrollment",
             "tour",
@@ -1450,7 +1475,7 @@ class TourPaymentSerializer(serializers.ModelSerializer):
         return f"{obj.student.first_name} {obj.student.last_name}"
 
 
-class PaymentSerializer(serializers.ModelSerializer):
+class PaymentSerializer(CampusPaymentValidationMixin, serializers.ModelSerializer):
     """Serializer for general (non-tuition) payments"""
 
     student_name = serializers.SerializerMethodField(read_only=True)
@@ -1465,6 +1490,7 @@ class PaymentSerializer(serializers.ModelSerializer):
     class Meta:
         model = Payment
         fields = [
+            "campus",
             "id",
             "sale",
             "student",

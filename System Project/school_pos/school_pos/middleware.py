@@ -129,7 +129,9 @@ class ResponseHeaderSanitizerMiddleware:
         # Cloudflare Web Analytics injects its beacon on every proxied HTML
         # page; allow that single origin instead of weakening script-src.
         "script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; "
-        "style-src 'self' 'unsafe-inline'; "
+        # Font stylesheets (jazzmin/legacy admin pages and injected Lato) come
+        # from Google's font CDN; font-src below already allows https.
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
         "img-src 'self' data: https:; "
         "connect-src 'self'; "
         "font-src 'self' data: https:; "

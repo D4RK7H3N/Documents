@@ -13,7 +13,8 @@ const body = Buffer.concat([
       'Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n',
   ),
   fs.readFileSync(file),
-  Buffer.from(`\r\n--${boundary}--\r\n`),
+  Buffer.from(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="campus"\r\n\r\n` +
+      (process.env.IMPORT_CAMPUS || 'AMPARO') + `\r\n--${boundary}--\r\n`),
 ])
 
 const req = https.request(

@@ -4,6 +4,8 @@ from django.core.validators import FileExtensionValidator
 
 import os
 import uuid
+from campuses.defaults import default_campus_id
+from campuses.rules import CampusRulesModelMixin
 
 
 # Module-level so Django can serialize them into migrations (a closure or
@@ -22,7 +24,8 @@ def _student_document_upload_to(instance, filename):
     return f"student_documents/{uuid.uuid4().hex}{ext}"
 
 
-class Student(models.Model):
+class Student(CampusRulesModelMixin, models.Model):
+    campus = models.ForeignKey("campuses.Campus", on_delete=models.PROTECT, default=default_campus_id, related_name="students")
     # 1. Personal Information
     lrn = models.CharField(max_length=20, unique=True)
     first_name = models.CharField(max_length=100)

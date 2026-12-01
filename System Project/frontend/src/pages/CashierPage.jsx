@@ -13,6 +13,7 @@ import apiClient, { financeAPI, studentsAPI, chargeAPI, productAPI, salesAPI, to
 import ReceiptPaper, { RECEIPT_PAGE_STYLE } from '../components/ReceiptPaper'
 import { useSchoolConfig } from '../contexts/SchoolConfigContext'
 import { useAuth } from '../context/AuthContext'
+import { useCampus } from '../context/CampusContext'
 import { storage } from '../services/storage'
 import { staffName } from '../utils/staffName'
 import { isElectron, printHtml, buildReceiptHtml, buildDailyCashReportHtml } from '../utils/printDocument'
@@ -38,6 +39,7 @@ const CATEGORIES = [
 
 export default function CashierPage() {
   const { config, printLogo } = useSchoolConfig()
+  const { campus } = useCampus()
   const { user } = useAuth()
 
   // ---- terminal / mode -------------------------------------------------
@@ -111,7 +113,7 @@ export default function CashierPage() {
   const handlePrintReceipt = async () => {
     if (isElectron()) {
       try {
-        await printHtml(buildReceiptHtml(receipt, config, printLogo), {
+        await printHtml(buildReceiptHtml(receipt, config, printLogo, campus), {
           pageSize: 'receipt',
           title: 'Official Receipt',
         })
@@ -685,7 +687,16 @@ const loadTransactions = useCallback(async (forStudentId) => {
       }
       loadTransactions()
     } catch (err) {
-      showToast(err?.response?.data?.error || err?.response?.data?.detail || 'Payment failed', 'error')
+      // DRF field errors (e.g. {"campus": "Amparo is not permitted ..."})
+      // must reach the cashier — a generic "Payment failed" hides the fix.
+      const body = err?.response?.data
+      const detail = typeof body === 'string' ? body
+        : Array.isArray(body) ? body.map(e => typeof e === 'string' ? e : JSON.stringify(e)).join(' ')
+        : body && typeof body === 'object'
+          ? Object.entries(body).map(([field, value]) =>
+              `${field}: ${Array.isArray(value) ? value.join(' ') : value}`).join(' ')
+          : ''
+      showToast(detail || err?.message || 'Payment failed', 'error')
     } finally {
       setProcessing(false)
     }
@@ -1638,7 +1649,7 @@ const loadTransactions = useCallback(async (forStudentId) => {
               </button>
             </div>
 
-            <ReceiptPaper ref={receiptRef} receipt={receipt} config={config} printLogo={printLogo} />
+            <ReceiptPaper ref={receiptRef} receipt={receipt} config={config} printLogo={printLogo} campus={campus} />
 
             <div className="px-6 py-4 border-t border-gray-100 flex flex-wrap gap-2 no-print">
               <ActionButton variant="secondary" size="sm" onClick={() => setShowReceipt(false)}>Close</ActionButton>

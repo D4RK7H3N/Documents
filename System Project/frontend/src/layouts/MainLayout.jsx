@@ -3,6 +3,7 @@ import { useNavigate, useLocation, NavLink } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import { useSchoolConfig } from '../contexts/SchoolConfigContext'
 import { useNotification } from '../context/NotificationContext'
+import { useCampus } from '../context/CampusContext'
 import {
   Settings,
   Menu,
@@ -25,6 +26,7 @@ import {
   User,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   LogOut,
   GraduationCap as SchoolIcon,
   Home,
@@ -97,11 +99,13 @@ export default function MainLayout({ children }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false)
   const [showNotifications, setShowNotifications] = useState(false)
+  const [showCampus, setShowCampus] = useState(false)
   const navigate = useNavigate()
   const location = useLocation()
   const { user, logout } = useAuth()
   const { config, schoolName, schoolShortName, schoolLogo } = useSchoolConfig()
   const { notifications, unreadCount, markAsRead, markAllAsRead, dismissNotification, clearAll } = useNotification()
+  const { campuses, campus, setCampusId } = useCampus()
 
   const visibleGroups = filterGroups(navigationGroups, user)
   const role = user?.role || (user?.is_superuser ? 'admin' : user?.is_staff ? 'staff' : 'user')
@@ -155,6 +159,33 @@ export default function MainLayout({ children }) {
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3">
+            {campuses.length > 1 && (
+              <div className="relative">
+                <button
+                  onClick={() => setShowCampus(!showCampus)}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-gray-200 bg-gray-50 text-xs font-medium text-gray-700 hover:bg-blue-50 hover:border-blue-200"
+                  title="Active campus"
+                >
+                  <Building size={14} className="text-blue-600" />
+                  <span className="hidden md:inline">{campus?.name || 'All campuses'}</span>
+                  <ChevronDown size={13} />
+                </button>
+                {showCampus && (
+                  <div className="absolute right-0 mt-2 w-56 bg-white border border-gray-200 rounded-xl shadow-xl z-50 py-1">
+                    {campuses.map((c) => (
+                      <button
+                        key={c.id}
+                        onClick={() => { setCampusId(c.id); setShowCampus(false) }}
+                        className={`w-full text-left px-3 py-2 hover:bg-blue-50 ${String(c.id) === String(campus?.id) ? 'bg-blue-50 text-blue-700' : 'text-gray-700'}`}
+                      >
+                        <span className="block text-xs font-semibold">{c.name}</span>
+                        <span className="block text-[10px] text-gray-500">{c.code}{c.address ? ` — ${c.address}` : ''}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             <div className="hidden sm:flex items-center gap-3 pl-3 border-l border-gray-200">
               <div className="flex flex-col items-end">
                 <span className="text-sm font-semibold text-gray-900">{user?.username || 'Admin'}</span>

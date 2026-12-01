@@ -39,336 +39,35 @@ from graduation.models import GraduationEvent, StudentGraduation, GraduationPaym
 from payments.models import Payment
 from tracks.models import Adviser, Strand, Course, Section
 from school_pos.middleware import resolve_terminal
+from campuses.permissions import (
+    CampusScopedMixin, allowed_campus_ids, campus_ids_for_request, scope_queryset,
+)
+from campuses.rules import (
+    enforce_payment_campus, find_campus, require_payment, resolve_payment_campus,
+)
+from campuses.levels import to_campus_level
 
 
-def _canonical_grade_level(raw, level_type, shs_grade, college_year):
-    """Normalise a year-level cell to the values the app uses.
-
-    The enrollment sheet writes things like "1st Year", "1st Year Tesda
-    Accredited" or "Grade 11"; the app's own dropdowns use "Grade 11",
-    "Grade 12", "1st Year Bundled" and "2nd Year Bundled".
-    Without this an imported student lands in no year-level bucket at all.
-    """
-    text = (raw or "").strip()
-    low = text.lower()
-    if not low:
-        return ""
-    if low in ("graduated", "graduate", "grad"):
-        return "Graduated"
-    if level_type == "SHS":
-        if "12" in low:
-            return "Grade 12"
-        if "11" in low:
-            return "Grade 11"
-        return text
-    if level_type == "BUN":
-        # The same wording the dropdowns use, so an imported student lands in
-        # the same bucket as one added by hand.
-        if low.startswith("2") or "second" in low:
-            return "2nd Year Bundled"
-        if low.startswith("1") or "first" in low:
-            return "1st Year Bundled"
-        return text
-    return text
-
-
-def _canonical_level_type(raw, grade_level):
-    """Normalise the level type, deriving it from the year level when the
-    sheet has no Level Type column (a 1st Year row is a Bundled row)."""
-    value = (raw or "").strip().upper().replace(" ", "")
-    if value in ("SHS", "SH", "SENIORHIGHSCHOOL", "SENIORHIGH"):
-        return "SHS"
-    if value in ("BUN", "BUNDLED", "TESDA", "TVL"):
-        return "BUN"
-    if value in ("COL", "COLLEGE"):
-        return "COL"
-    low = (grade_level or "").strip().lower()
-    if "grade" in low:
-        return "SHS"
-    if "bundled" in low or "tesda" in low or "year" in low:
-        return "BUN"
-    if "college" in low:
-        return "COL"
-    return "SHS"
-
-
-def _clean_lrn(value):
-    """Turn the school's LRN into 12 plain digits.
-
-    Their sheets were exported from Excel, so a 12-digit LRN can arrive as a
-    float in scientific notation ("1.177E+11") and with stray separators.
-    A number in scientific notation is a ROUNDED number - Excel threw away
-    the digits - so it is not a usable LRN and comes back empty.
-    """
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    if "e" in text.lower() and "+" in text:
-        return ""
-    if text.endswith(".0"):
-        text = text[:-2]
-    # A number typed as text in Excel keeps a stray quote ("117414100000'").
-    text = text.strip("'").replace(",", "").replace(" ", "").strip()
-    # The school writes "NA" where there is no number yet.
-    if text.upper() in ("NA", "N/A", "NONE", "NULL", "NIL", "TBD", "?"):
-        return ""
-    return text
-
-
-def _placeholder_lrn(last_name, first_name, dob):
-    """A stable stand-in LRN for a sheet row that has none.
-
-    Some of the school's files have no LRN column at all, and their CSV
-    exports lost the digits to Excel's rounding. A student still has to reach
-    the roster, so a placeholder is made from the name and the date of
-    birth: the same student always gets the same number, so re-importing
-    the file updates that student instead of creating a duplicate.
-    """
-    import hashlib
-
-    key = "%s|%s|%s" % (
-        (last_name or "").strip().lower(),
-        (first_name or "").strip().lower(),
-        (dob or "").strip().lower(),
-    )
-    digits = hashlib.sha1(key.encode("utf-8")).hexdigest()
-    number = int(digits[:11], 16) % 10 ** 11
-    return "0%011d" % number
-
-
-def _pick_section(level_type, grade_year, strand_obj, course_obj, counts):
-    """The section of this year level that teaches the sheet's strand (SHS)
-    or course (Bundled), or None when the school has not created one.
-
-    The sections are configured with their strand, so a sheet that only names
-    the strand can still be placed. The section with the fewest students
-    takes the next one so the classes stay even; the name breaks a tie.
-    """
-    queryset = Section.objects.filter(level_type=level_type, grade_year=grade_year)
-    if strand_obj is not None:
-        queryset = queryset.filter(strand_id=strand_obj.id)
-    elif course_obj is not None:
-        queryset = queryset.filter(course_id=course_obj.id)
-    else:
-        return None
-    candidates = list(queryset.order_by("name"))
-    if not candidates:
-        return None
-
-    def student_count(name):
-        if name not in counts:
-            counts[name] = Student.objects.filter(section=name).count()
-        return counts[name]
-
-    return min(candidates, key=lambda s: (student_count(s.name), s.name)).name
-
-
-def _match_strand(value):
-    """The school's strand for a wording used in an enrollment sheet.
-
-    A strand is named by its own name, by its code or by one of the
-    alternative names the admin recorded for it (the DepEd programme names
-    the school knows them by).
-    """
-    text = (value or "").strip()
-    if not text:
-        return None
-    strand = (
-        Strand.objects.filter(name__iexact=text).first()
-        or Strand.objects.filter(code__iexact=text).first()
-    )
-    if strand:
-        return strand
-    for candidate in Strand.objects.exclude(aliases__isnull=True).exclude(aliases=""):
-        names = [
-            a.strip().lower()
-            for a in (candidate.aliases or "").split(",")
-            if a.strip()
-        ]
-        if text.lower() in names:
-            return candidate
-    return None
-
-
-def _match_course(value):
-    """The school's course for a wording used in an enrollment sheet."""
-    text = (value or "").strip()
-    if not text:
-        return None
-    course = (
-        Course.objects.filter(name__iexact=text).first()
-        or Course.objects.filter(code__iexact=text).first()
-    )
-    if course:
-        return course
-    for candidate in Course.objects.exclude(aliases__isnull=True).exclude(aliases=""):
-        names = [
-            a.strip().lower()
-            for a in (candidate.aliases or "").split(",")
-            if a.strip()
-        ]
-        if text.lower() in names:
-            return candidate
-    return None
-
-
-def _sections_named_in_file(file_name):
-    """The sections a class list is named after.
-
-    The school's sheets are named after their class
-    ("G-11-THESSALONIANS-FBS.csv", "ATS_1B_bundle_.xlsx", "HRS1B.csv"), so
-    the file name says which class the rows belong to. The comparison
-    ignores the separators, so "HRS 1B" is found in "HRS1B.csv" and
-    "ATS 1A" in "ATS 1-Anew.xls".
-    """
-    stem = os.path.splitext(os.path.basename(file_name or ""))[0].upper()
-    compact = "".join(ch for ch in stem if ch.isalnum())
-    if not compact:
-        return []
-    found = []
-    for candidate in Section.objects.all().order_by("name"):
-        name = (candidate.name or "").strip()
-        key = "".join(ch for ch in name.upper() if ch.isalnum())
-        if len(key) < 3 or key not in compact:
-            continue
-        found.append((compact.index(key), -len(key), name))
-    # The earliest match wins: "G11- PROVERBS AMOS.xlsx" names two classes
-    # and the first one is the class of the sheet.
-    found.sort()
-    return [name for _, _, name in found]
-
-
-def _parse_dob(value):
-    """Parse a date-of-birth cell into a date.
-
-    Excel hands back real dates for date-formatted cells and strings for
-    everything else, so both are handled. Unparseable values return None
-    instead of failing the whole row.
-    """
-    if not value:
-        return None
-    if hasattr(value, "year"):
-        return value.date() if hasattr(value, "date") else value
-    text = str(value).strip()
-    if not text:
-        return None
-    for fmt in (
-        "%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%m/%d/%y", "%Y/%m/%d",
-        "%d-%m-%Y", "%B %d, %Y", "%b %d, %Y", "%d %B %Y",
-        # A cell that Excel already formatted as a date and that reached the
-        # importer as text ("2008-04-21 00:00:00").
-        "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M",
-        # The other ways the school's sheets write a date.
-        "%d-%b-%y", "%d-%b-%Y", "%b %d, %Y", "%B %d, %Y", "%b. %d, %Y",
-        "%m/%d.%Y", "%m-%d-%Y", "%d.%m.%Y",
-    ):
-        try:
-            parsed = datetime.strptime(text, fmt).date()
-        except ValueError:
-            continue
-        if parsed > date.today():
-            # A birth date cannot be in the future - the sheet wrote the year
-            # wrong (a two digit year, "16/1/26"). The date is left empty
-            # instead of being stored wrong.
-            return None
-        return parsed
-    # A stray space inside the date ("04/24/ 2008").
-    tight = "".join(text.split())
-    if tight != text:
-        return _parse_dob(tight)
-    return None
-
-
-def _current_school_year():
-    """The school's configured academic year (e.g. "2026-2027") or None."""
-    from school_config.models import SchoolConfiguration
-
-    cfg = SchoolConfiguration.objects.first()
-    return (cfg.current_academic_year or "").strip() if cfg else ""
-
-
-def _sync_grade_label(student):
-    """Recompute current_grade_level from the raw grade columns.
-
-    The label is what the roster, the class lists and the import all read,
-    so it has to follow the year level - whichever way that was changed.
-    """
-    if student.level_type == "SHS":
-        if student.shs_grade == "12":
-            student.current_grade_level = "Grade 12"
-        elif student.shs_grade == "11":
-            student.current_grade_level = "Grade 11"
-        elif student.shs_grade:
-            student.current_grade_level = f"Grade {student.shs_grade}"
-        else:
-            student.current_grade_level = student.current_grade_level or "N/A"
-    elif student.level_type in ("BUN", "COL"):
-        if student.college_year == "1":
-            student.current_grade_level = (
-                "1st Year Bundled"
-                if student.level_type == "BUN"
-                else "College 1st Year"
-            )
-        elif student.college_year == "2":
-            student.current_grade_level = (
-                "2nd Year Bundled"
-                if student.level_type == "BUN"
-                else "College 2nd Year"
-            )
-        elif student.college_year in ("3", "4"):
-            ordinal = "3rd" if student.college_year == "3" else "4th"
-            student.current_grade_level = f"College {ordinal} Year"
-    return student.current_grade_level
-
-
-def _apply_section_placement(student, section_obj):
-    """Put a student in a section the way that section defines it.
-
-    A section has one strand and one year level, so a student who transfers
-    to another section has to move with it. Before this, a transfer could
-    leave the roster saying the student is in the Automotive section while
-    their strand still said Electronics - and the class list and the SOA
-    then disagreed with each other.
-
-    Returns True when something was changed.
-    """
-    import re as _re
-
-    if section_obj is None:
-        return False
-
-    changed = False
-
-    if section_obj.strand_id:
-        if student.strand_id != section_obj.strand_id:
-            changed = True
-        student.strand = section_obj.strand
-        student.track_strand = section_obj.strand.name
-
-    if section_obj.level_type and student.level_type != section_obj.level_type:
-        student.level_type = section_obj.level_type
-        changed = True
-
-    grade = (section_obj.grade_year or "").strip()
-    match = _re.search(r"(\d+)", grade)
-    if match:
-        num = match.group(1)
-        if _re.search(r"year", grade, _re.IGNORECASE):
-            if student.college_year != num:
-                changed = True
-            student.college_year = num
-            if student.level_type == "SHS" and student.shs_grade is not None:
-                student.shs_grade = None
-                changed = True
-        else:
-            if student.shs_grade != num:
-                changed = True
-            student.shs_grade = num
-            if student.level_type in ("BUN", "COL") and student.college_year is not None:
-                student.college_year = None
-                changed = True
-
-    return changed
+# Import helpers live in api.student_import, shared by the fast path and the
+# new preview/commit actions. Re-exported under their old names for the manual
+# section-transfer methods below.
+from .student_import import (
+    apply_section_placement as _apply_section_placement,
+    canonical_grade_level as _canonical_grade_level,
+    canonical_level_type as _canonical_level_type,
+    clean_lrn as _clean_lrn,
+    current_school_year as _current_school_year,
+    match_course as _match_course,
+    match_strand as _match_strand,
+    parse_dob as _parse_dob,
+    pick_section as _pick_section,
+    placeholder_lrn as _placeholder_lrn,
+    sections_named_in_file as _sections_named_in_file,
+    sync_grade_label as _sync_grade_label,
+)
+from .student_import import (
+    RECORD_FIELDS, build_preview, commit_records, extract_records, read_sheets,
+)
 
 
 def _or_no(ref, date_value, fallback_id):
@@ -617,7 +316,7 @@ class LoginViewSet(viewsets.ViewSet):
 _BULK_IMPORT_PROGRESS = {}
 
 
-class StudentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
+class StudentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelViewSet):
     """Student CRUD operations"""
 
     queryset = Student.objects.all()
@@ -673,7 +372,7 @@ class StudentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
                 | Q(lrn__icontains=search)
             )
 
-        return queryset
+        return scope_queryset(queryset, self.request.user)
 
     def get_serializer_class(self):
         if self.action == "retrieve":
@@ -985,20 +684,24 @@ class StudentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
     @action(detail=False, methods=["get"])
     def statistics(self, request):
         """Get student statistics"""
-        total_students = Student.objects.count()
+        campus_ids = campus_ids_for_request(request)
+        students = Student.objects.filter(campus_id__in=campus_ids)
+        total_students = students.count()
 
         # Safe query for enrollment_status
         active_students = (
-            Student.objects.filter(enrollment_status="Active").count()
+            students.filter(enrollment_status="Active").count()
             if hasattr(Student, "enrollment_status")
             else 0
         )
 
-        active_dorm = DormAssignment.objects.filter(status="Active").count()
+        active_dorm = DormAssignment.objects.filter(
+            status="Active", student__campus_id__in=campus_ids
+        ).count()
 
         # Safe query for tuition_balance
         total_balance = (
-            Student.objects.aggregate(Sum("tuition_balance"))["tuition_balance__sum"]
+            students.aggregate(Sum("tuition_balance"))["tuition_balance__sum"]
             or 0
         )
 
@@ -1996,1031 +1699,182 @@ class StudentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
-    @action(detail=False, methods=["post"])
-    def bulk_upload(self, request):
-        """Upload students from Excel file"""
-
+    @staticmethod
+    def _upload_file(request):
+        """The uploaded spreadsheet, or a Response explaining why it is bad."""
         file = request.FILES.get("file")
         if not file:
-            return Response(
+            return None, Response(
                 {"success": False, "error": "No file provided"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-
-        file_name = (file.name or "").lower()
-        if not file_name.endswith((".xlsx", ".xls", ".csv")):
-            return Response(
-                {
-                    "success": False,
-                    "error": "Please upload an .xlsx, .xls or .csv file.",
-                },
+        name = (file.name or "").lower()
+        if not name.endswith((".xlsx", ".xls", ".csv")):
+            return None, Response(
+                {"success": False,
+                 "error": "Please upload an .xlsx, .xls or .csv file."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        return file, None
 
+    @staticmethod
+    def _progress_entry(request, total):
+        """Register a live progress counter for the loading screen."""
+        progress_id = str(request.data.get("progress_id") or "").strip()
+        entry = None
+        if progress_id:
+            while len(_BULK_IMPORT_PROGRESS) >= 40:
+                _BULK_IMPORT_PROGRESS.pop(next(iter(_BULK_IMPORT_PROGRESS)), None)
+            entry = {
+                "total": total, "done": 0, "finished": False, "summary": None,
+            }
+            _BULK_IMPORT_PROGRESS[progress_id] = entry
+        return progress_id, entry
+
+    @staticmethod
+    def _import_campus(request):
+        """Every import needs an explicit campus the caller may use."""
+        value = request.data.get("campus")
+        if value in (None, ""):
+            return None, Response(
+                {"success": False, "error": "campus is required for import."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        campus = find_campus(value)
+        if campus is None:
+            return None, Response(
+                {"success": False, "error": "Unknown campus."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if campus.pk not in allowed_campus_ids(request.user):
+            return None, Response(
+                {"success": False,
+                 "error": "You are not allowed to import into campus %s." % campus.name},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return campus, None
+
+    @action(detail=False, methods=["post"], url_path="bulk_upload/preview")
+    def preview_upload(self, request):
+        """Parse a spreadsheet and return what was understood. Writes nothing."""
+        file, error = self._upload_file(request)
+        if error:
+            return error
+        campus, error = self._import_campus(request)
+        if error:
+            return error
         try:
-            # Load the sheet into plain rows. The school sends .xlsx, .xls
-            # AND .csv files, so all three have to work.
-            payload = file.read()
-            rows = []
-            if file_name.endswith(".xlsx"):
-                workbook = load_workbook(io.BytesIO(payload))
-                # Try to get the "Student Data Enrollment" sheet, fallback to active sheet
-                if "Student Data Enrollment" in workbook.sheetnames:
-                    sheet = workbook["Student Data Enrollment"]
-                else:
-                    sheet = workbook.active
-                for row in sheet.iter_rows(values_only=True):
-                    rows.append(list(row))
-            elif file_name.endswith(".xls"):
-                import xlrd
-
-                book = xlrd.open_workbook(file_contents=payload)
-                sheet = book.sheet_by_index(0)
-                for r in range(sheet.nrows):
-                    row = []
-                    for c in range(sheet.ncols):
-                        cell = sheet.cell(r, c)
-                        if cell.ctype == xlrd.XL_CELL_DATE:
-                            # A date cell comes back as a serial number -
-                            # turn it back into a date.
-                            try:
-                                row.append(
-                                    xlrd.xldate_as_datetime(
-                                        cell.value, book.datemode
-                                    )
-                                )
-                                continue
-                            except Exception:
-                                pass
-                        if (
-                            cell.ctype == xlrd.XL_CELL_NUMBER
-                            and float(cell.value).is_integer()
-                        ):
-                            # A phone number or a number typed into the sheet
-                            # must not keep its ".0".
-                            row.append(int(cell.value))
-                            continue
-                        row.append(cell.value)
-                    rows.append(row)
-            else:
-                # The school exports the sheets from Excel on Windows, and
-                # those files are written in the system's own encoding
-                # (Windows-1252): a name like "Broñosa" must not come out as
-                # "Bro?osa".
-                try:
-                    text = payload.decode("utf-8-sig")
-                except UnicodeDecodeError:
-                    text = payload.decode("cp1252", errors="replace")
-                rows = [list(r) for r in csv.reader(io.StringIO(text))]
-
-            if not rows:
+            sheets = read_sheets(file.read(), file.name)
+            if not sheets or not any(sheet.get("rows") for sheet in sheets):
                 return Response(
                     {"success": False, "error": "The file is empty."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+            preview = build_preview(sheets, file.name, campus=campus)
+            preview["success"] = True
+            preview["message"] = "Review the students below before importing."
+            return Response(preview)
+        except Exception as exc:
+            return Response(
+                {"success": False, "error": str(exc)},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
-            # Get headers from first row.
-            # A blank heading still occupies its column, so it is kept as an
-            # empty name - dropping it would shift every following column and
-            # the row would be read one column to the left.
-            headers = []
-            for value in rows[0]:
-                if value in (None, ""):
-                    headers.append("")
-                else:
-                    headers.append(str(value).strip().lower())
+    @action(detail=False, methods=["post"], url_path="bulk_upload/commit")
+    def commit_upload(self, request):
+        """Apply the rows the operator reviewed and edited on the confirm screen."""
+        records = request.data.get("records")
+        if not isinstance(records, list) or not records:
+            return Response(
+                {"success": False, "error": "No reviewed students to import."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if len(records) > 5000:
+            return Response(
+                {"success": False, "error": "Too many students in one import."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        cleaned = []
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            values = record.get("values") or {}
+            if not isinstance(values, dict):
+                values = {}
+            cleaned.append({
+                "sheet": str(record.get("sheet") or ""),
+                "row": record.get("row", 0),
+                "values": {k: ("" if values.get(k) is None else str(values.get(k)))
+                           for k in RECORD_FIELDS},
+            })
+        _, entry = self._progress_entry(request, len(cleaned))
+        try:
+            summary = commit_records(
+                cleaned, progress=entry,
+                campus_ids=allowed_campus_ids(request.user),
+            )
+            if entry is not None:
+                entry["finished"] = True
+                entry["summary"] = {
+                    "created": summary.get("created_count", 0),
+                    "updated": summary.get("updated_count", 0),
+                    "skipped": summary.get("skipped_count", 0),
+                    "errors": len(summary.get("errors", [])),
+                }
+            return Response(summary)
+        except Exception as exc:
+            return Response(
+                {"success": False, "error": str(exc)},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
-            if not any(headers):
+    @action(detail=False, methods=["post"])
+    def bulk_upload(self, request):
+        """Fast path (scripts): parse and import without the review screen."""
+        file, error = self._upload_file(request)
+        if error:
+            return error
+        campus, error = self._import_campus(request)
+        if error:
+            return error
+        try:
+            sheets = read_sheets(file.read(), file.name)
+            if not sheets or not any(sheet.get("rows") for sheet in sheets):
                 return Response(
-                    {"success": False, "error": "No headers found in the first row"},
+                    {"success": False, "error": "The file is empty."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-
-            # ---- work out which column is which ----------------------------
-            # Schools name the same column differently ("Section",
-            # "Section Name", "Sec", "Block"...), and a column that is not
-            # recognised is silently ignored - the students then land with no
-            # section at all. Headers are therefore matched on a normalised
-            # form (letters and digits only) and, when several columns could
-            # serve the same field, the one that comes FIRST in the sheet
-            # wins: the enrollment sheet puts the student's columns before the
-            # guardian's, so "Address" (student) and the second "Address"
-            # (guardian) are told apart by their position, not by name.
-            def _norm_header(value):
-                return "".join(
-                    ch for ch in str(value).strip().lower() if ch.isalnum()
-                )
-
-            header_list = list(headers)
-            norm_first = {}
-            for index, header in enumerate(header_list):
-                norm_first.setdefault(_norm_header(header), index)
-
-            def _row_key(index):
-                """The key this column ends up under in row_data. Repeated
-                headers are suffixed ("address__2")."""
-                original = header_list[index]
-                seen = sum(1 for h in header_list[:index] if h == original)
-                return original if seen == 0 else f"{original}__{seen + 1}"
-
-            def _match(aliases, needles=()):
-                found = []
-                for alias in aliases:
-                    index = norm_first.get(alias)
-                    if index is not None and index not in found:
-                        found.append(index)
-                for norm_key, index in norm_first.items():
-                    if any(n in norm_key for n in needles) and index not in found:
-                        found.append(index)
-                return sorted(found)
-
-            def _pick(aliases, needles=(), after=None, occurrence=0):
-                """The column for a field. With `after`, only columns further
-                right than that index are considered (the guardian's copy of
-                a repeated column)."""
-                found = _match(aliases, needles)
-                if after is not None:
-                    later = [i for i in found if i > after]
-                    if later:
-                        found = later
-                if not found:
-                    return None
-                index = found[min(occurrence, len(found) - 1)]
-                return _row_key(index)
-
-            header_aliases = {
-                "lrn": ("lrn", "lrnnumber", "lrnno",
-                        "learnerreferencenumber", "studentid", "studentnumber",
-                        "idnumber"),
-                "first_name": ("firstname", "first", "fname", "givenname"),
-                "middle_name": ("middlename", "middle", "mname"),
-                "last_name": ("lastname", "last", "lname", "surname",
-                              "familyname"),
-                "student_name": ("studentname", "name", "fullname"),
-                "gender": ("gender", "sex"),
-                "address": ("homeaddress", "studentaddress", "address"),
-                "dob": ("dob", "dateofbirth", "birthday", "birthdate", "bd"),
-                "contact_number": ("contactnumber", "contactno", "contact",
-                                   "phone", "phonenumber", "cellphone",
-                                   "cellnumber", "mobile"),
-                "guardian_name": ("guardian", "guardianname", "guardianparent",
-                                  "guardianparentname", "parent"),
-                "strand": ("strand", "strands", "strandcourse", "trackstrand",
-                           "track", "trackstrands", "specialization", "program"),
-                "course": ("course", "courses", "coursecodename"),
-                "section": ("section", "sectionname", "sec", "block",
-                            "class", "classname", "sectionassignment",
-                            "sectioncode", "homeroom"),
-                "grade_level": ("gradelevel", "grade", "yearlevel", "year",
-                                "level", "shsgrade", "collegeyear",
-                                "gradeyear", "gradeandyear"),
-                "school_year": ("schoolyear", "academicyear", "sy", "sydescription"),
-                "tuition": ("tuition", "tuitionfee", "tuitionbalance",
-                            "tuitionamount"),
-                "amount_paid": ("amountpaid", "tuitionpaid", "paid", "paidamount"),
-                "payment_method": ("paymentmethod", "method"),
-            }
-            header_substrings = {
-                "section": ("section", "block", "class"),
-                "strand": ("strand", "track"),
-                "course": ("course",),
-                "grade_level": ("grade", "year", "level"),
-                "tuition": ("tuition",),
-                "amount_paid": ("paid",),
-                "school_year": ("schoolyear", "academicyear"),
-                "address": ("address",),
-                "contact_number": ("contact", "phone", "mobile"),
-            }
-
-            hmap = {}
-            for field, aliases in header_aliases.items():
-                key = _pick(aliases, header_substrings.get(field, ()))
-                if key:
-                    hmap[field] = key
-
-            # The guardian's copy of the address / contact columns is the one
-            # AFTER the student's.
-            address_index = norm_first.get(_norm_header(hmap.get("address", "")))
-            hmap["guardian_address"] = _pick(
-                ("guardianaddress", "guardianparentaddress"),
-                ("address",),
-                after=address_index,
+            sheet = sheets[0]
+            preview = extract_records(sheet, file.name, campus=campus)
+            records = preview["records"]
+            _, entry = self._progress_entry(request, len(records))
+            summary = commit_records(
+                records, progress=entry,
+                campus_ids=allowed_campus_ids(request.user),
             )
-            contact_index = norm_first.get(_norm_header(hmap.get("contact_number", "")))
-            hmap["guardian_contact"] = _pick(
-                ("guardiancontact", "guardiancontactnumber",
-                 "guardianparentcontact", "guardianphone", "parentcontact"),
-                ("contact", "phone", "mobile"),
-                after=contact_index,
-            )
-
-            def _cell(row, field, *legacy):
-                """Value for a field: the detected column first, then any
-                legacy alias, then empty."""
-                key = hmap.get(field)
-                if key and key in row:
-                    value = row.get(key)
-                    if value not in (None, ""):
-                        return value
-                for alias in legacy:
-                    value = row.get(alias)
-                    if value not in (None, ""):
-                        return value
-                return ""
-
-            created_count = 0
-            updated_count = 0
-            errors = []
-            skipped_count = 0
-            sections_created = 0
-            sections_updated = 0
-            warnings = []
-            rows_with_section = 0
-            # Rows that arrived without a Section column and were placed into
-            # a section from the strand their sheet names.
-            rows_placed_by_strand = 0
-            rows_placed_by_strand_list = []
-            # Rows that were placed into the class their FILE NAME says
-            # ("ATS 1A", "HRS 1B", "Thessalonians").
-            rows_placed_by_file = 0
-            # Rows whose LRN was missing (or lost to Excel's rounding) and
-            # got a stable placeholder instead.
-            placeholder_lrns = 0
-            # Students whose placeholder number was replaced by the real LRN
-            # when the school sent the sheet again with the numbers in it.
-            placeholder_upgraded = 0
-            # The school lists some students twice in one sheet - the same
-            # person on two lines. This remembers who was already read.
-            seen_students = {}
-            merged_duplicates = 0
-            section_counts = {}
-            # The school's sheets have no Section column - the class is in the
-            # FILE NAME ("G-11-THESSALONIANS-FBS.csv"). The sections whose
-            # name appears in it are collected here, in the order they appear.
-            try:
-                file_sections = _sections_named_in_file(file.name or "")
-            except Exception:
-                file_sections = []
-            file_section_objs = []
-            if file_sections:
-                found = {
-                    section.name: section
-                    for section in Section.objects.filter(name__in=file_sections)
+            if entry is not None:
+                entry["finished"] = True
+                entry["summary"] = {
+                    "created": summary.get("created_count", 0),
+                    "updated": summary.get("updated_count", 0),
+                    "skipped": summary.get("skipped_count", 0),
+                    "errors": len(summary.get("errors", [])),
                 }
-                file_section_objs = [
-                    found[name] for name in file_sections if name in found
-                ]
-            rows_without_section = []
-            unmapped_strands = {}
-            strands_inherited = 0
-
-            # Live progress for the loading screen: the browser keeps polling
-            # import_progress/ with this id while the import request runs.
-            progress_id = str(request.data.get("progress_id") or "").strip()
-            total_rows = max(0, len(rows) - 1)
-            if progress_id:
-                # Keep the store bounded - only the recent imports matter.
-                while len(_BULK_IMPORT_PROGRESS) >= 40:
-                    _BULK_IMPORT_PROGRESS.pop(next(iter(_BULK_IMPORT_PROGRESS)), None)
-                _BULK_IMPORT_PROGRESS[progress_id] = {
-                    "total": total_rows,
-                    "done": 0,
-                    "finished": False,
-                    "summary": None,
-                }
-
-            for row_num, row in enumerate(rows[1:], start=2):
-                try:
-                    row_data = {}
-                    for idx, header in enumerate(headers):
-                        if not header:
-                            # A blank heading has no field of its own, but its
-                            # column still holds a value - skip the name, keep
-                            # the column.
-                            continue
-                        if idx < len(row):
-                            cell_value = row[idx]
-                            # The sheet repeats a few headers ("Address" and
-                            # "Contact Number" appear for the student AND the
-                            # guardian). Keep the first under the plain key and
-                            # the next ones under "header__2", "header__3", so
-                            # neither is lost.
-                            key = header
-                            if key in row_data:
-                                suffix = 2
-                                while f"{header}__{suffix}" in row_data:
-                                    suffix += 1
-                                key = f"{header}__{suffix}"
-                            row_data[key] = (
-                                cell_value if cell_value is not None else ""
-                            )
-
-                    # Extract fields - support multiple header variations
-                    # Debug: Print first row's data to help diagnose issues
-                    if row_num == 2 and not errors:
-                        logger.debug(
-                            "import row 2 header sample: %s", list(row_data.keys())[:5]
-                        )
-
-                    lrn = _clean_lrn(
-                        _cell(row_data, "lrn", "lrn", "lrn number", "student_id")
-                    )
-                    first_name = str(_cell(row_data, "first_name", "firstname", "first name")).strip()
-                    last_name = str(_cell(row_data, "last_name", "lastname", "last name")).strip()
-                    middle_name = str(_cell(row_data, "middle_name", "middle", "middlename", "middle name")).strip()
-                    grade_level = str(_cell(row_data, "grade_level", "gradelevel", "grade level", "grade/year level", "year level", "grade")).strip()
-                    level_type = (
-                        str(_cell(row_data, "level_type", "leveltype", "level type (shs/col/bun)", "level"))
-                        .strip()
-                        .upper()
-                    )
-                    # The class the sheet is about says which year level it
-                    # is: the bundled sheets carry no level column at all
-                    # ("ATS 1A", "HRS 1B"), and the section the admin set up
-                    # is the authority on it.
-                    if file_section_objs:
-                        file_section = file_section_objs[0]
-                        sheet_level = grade_level.strip().lower()
-                        if sheet_level not in ("graduated", "graduate", "grad"):
-                            if file_section.level_type:
-                                level_type = file_section.level_type
-                            if file_section.grade_year:
-                                grade_level = file_section.grade_year
-                    enrollment_status = str(
-                        row_data.get("status", "")
-                        or row_data.get("enrollment_status", "")
-                        or row_data.get("enrollment status", "")
-                        or "New"
-                    ).strip()
-                    track_strand = str(
-                        _cell(row_data, "strand", "track_strand", "track/course code", "strand", "track")
-                    ).strip()
-                    # The bundled sheets put the qualification in a "Course"
-                    # column instead of the strand column. When both columns
-                    # are the same one ("Strand/Course Code") the strand
-                    # column is used - it is the same value anyway.
-                    sheet_course = ""
-                    course_key = hmap.get("course")
-                    if course_key and course_key != hmap.get("strand"):
-                        sheet_course = str(row_data.get(course_key, "") or "").strip()
-                    section = str(
-                        _cell(row_data, "section", "section", "section name")
-                    ).strip()
-                    # Contact / address / guardian / demographics columns.
-                    # The enrollment sheet carries them; the importer used to
-                    # drop them on the floor.
-                    address = str(
-                        _cell(row_data, "address", "home address", "student address")
-                    ).strip()
-                    guardian_address = str(
-                        _cell(row_data, "guardian_address", "address__2", "guardian address", "guardian/parent address")
-                    ).strip()
-                    gender = str(_cell(row_data, "gender", "gender", "sex")).strip().title()
-                    # Some sheets write just "M" or "F", and one writes
-                    # "Famale".
-                    if gender in ("M", "F"):
-                        gender = "Male" if gender == "M" else "Female"
-                    elif gender == "Famale":
-                        gender = "Female"
-                    dob = str(
-                        _cell(row_data, "dob", "dob", "date of birth", "birthday")
-                    ).strip()
-                    contact_number = str(
-                        _cell(row_data, "contact_number", "contact number", "contact no", "contact", "phone", "cellphone")
-                    ).strip()
-                    guardian_name = str(
-                        _cell(row_data, "guardian_name", "guardian", "guardian name", "guardian/parent", "guardian/parent name")
-                    ).strip()
-                    guardian_contact = str(
-                        _cell(row_data, "guardian_contact", "contact number__2", "guardian contact", "guardian contact number", "guardian/parent contact", "guardian phone")
-                    ).strip()
-                    guardian_address = str(
-                        _cell(row_data, "guardian_address", "address__2", "guardian address")
-                    ).strip()
-
-                    # Column A of the enrollment sheet is "Student Name" in
-                    # "Last, First Middle" form ("Allego, James Ivan Caro").
-                    # Used whenever the dedicated name columns are empty.
-                    student_name = str(
-                        _cell(row_data, "student_name", "student name", "name", "full name")
-                    ).strip()
-                    if student_name and (not first_name or not last_name):
-                        if "," in student_name:
-                            last_part, rest = student_name.split(",", 1)
-                            parts = rest.strip().split()
-                            if parts:
-                                first_name = first_name or parts[0]
-                                middle_name = middle_name or " ".join(parts[1:])
-                            last_name = last_name or last_part.strip()
-                        else:
-                            parts = student_name.strip().split()
-                            if len(parts) >= 2:
-                                last_name = last_name or parts[-1]
-                                first_name = first_name or parts[0]
-                                middle_name = middle_name or " ".join(parts[1:-1])
-                            else:
-                                first_name = first_name or parts[0]
-                    # ---- tuition -------------------------------------------------
-                    # An imported student may already carry a fee for a school
-                    # year. The sheet can carry it: a "Tuition" column (the
-                    # fee for the year) and optionally an "Amount Paid"
-                    # column (already collected). Without a Tuition column
-                    # nothing is touched - the fee is set later from the Enroll
-                    # page or at the cashier.
-                    tuition = str(
-                        _cell(row_data, "tuition", "tuition", "tuition fee", "tuition balance")
-                    ).strip()
-                    tuition_paid = str(
-                        _cell(row_data, "amount_paid", "amount paid", "tuition paid", "paid")
-                    ).strip()
-                    row_school_year = str(
-                        _cell(row_data, "school_year", "school year", "academic year", "s.y.", "sy")
-                    ).strip() or (_current_school_year() or "")
-
-                    # Debug: Print extracted values for first row
-                    if row_num == 2 and not errors:
-                        logger.debug("import row 2 produced %d fields", len(row_data))
-
-                    # Skip empty rows
-                    if not lrn and not last_name and not first_name:
-                        skipped_count += 1
-                        continue
-
-                    # Some of the school's files have no LRN column at all,
-                    # and their CSV exports lost the digits to Excel's
-                    # rounding. The student still has to reach the roster,
-                    # so a stable placeholder is made from the name and the
-                    # date of birth - re-importing the file updates that
-                    # student instead of creating a duplicate.
-                    used_placeholder = False
-                    upgraded_lrn = False
-                    if not lrn:
-                        lrn = _placeholder_lrn(last_name, first_name, dob)
-                        placeholder_lrns += 1
-                        used_placeholder = True
-
-                    # Validate required fields
-                    if not lrn or not last_name or not first_name:
-                        errors.append(
-                            f"Row {row_num}: Missing required fields (LRN='{lrn}', FirstName='{first_name}', LastName='{last_name}')"
-                        )
-                        continue
-
-                    # The section counting happens after the strand lookup
-                    # below, where a row without a Section column can still be
-                    # placed into a section from its strand.
-
-                    # Validate level type — the sheet often has no Level Type
-                    # column, so it is derived from the year level instead of
-                    # failing the row.
-                    level_type = _canonical_level_type(level_type, grade_level)
-
-                    # Validate enrollment status
-                    valid_statuses = ["New", "Continuing", "Transferee", "ALS Graduate"]
-                    if enrollment_status not in valid_statuses:
-                        enrollment_status = "New"
-
-                    # Tuition: only ever set from an explicit Tuition column.
-                    # No auto-calculation from status - the fee structure is not
-                    # inferred here, tuition is assigned manually per student
-                    # afterwards. Anything unparseable leaves the balance at 0.
-                    tuition_fee = None
-                    if tuition:
-                        try:
-                            tuition_fee = Decimal(str(tuition).replace(",", ""))
-                        except (InvalidOperation, TypeError, ValueError):
-                            warnings.append(
-                                f"Row {row_num}: tuition '{tuition}' is not a number - skipped."
-                            )
-                    tuition_paid_amount = Decimal("0")
-                    if tuition_paid:
-                        try:
-                            tuition_paid_amount = Decimal(
-                                str(tuition_paid).replace(",", "")
-                            )
-                        except (InvalidOperation, TypeError, ValueError):
-                            tuition_paid_amount = Decimal("0")
-                            warnings.append(
-                                f"Row {row_num}: amount paid '{tuition_paid}' is not a number - treated as 0."
-                            )
-                    tuition_method = str(
-                        row_data.get("payment method", "")
-                        or row_data.get("payment_method", "")
-                        or row_data.get("method", "")
-                    ).strip() or "Cash"
-
-                    # Determine SHS grade or bundled year (only 1st/2nd Year)
-                    shs_grade = None
-                    college_year = None
-                    if level_type == "SHS":
-                        if "12" in str(grade_level):
-                            shs_grade = "12"
-                        else:
-                            shs_grade = "11"
-                    elif level_type in ("BUN", "COL"):
-                        if "2" in str(grade_level):
-                            college_year = "2"
-                        else:
-                            college_year = "1"
-
-                    # The year level the app uses. A "Graduated" row is marked as
-                    # such so it leaves the working roster and keeps its S.Y.
-                    canonical_grade = _canonical_grade_level(
-                        grade_level, level_type, shs_grade, college_year
-                    )
-                    is_graduated_row = canonical_grade == "Graduated"
-                    if is_graduated_row:
-                        enrollment_status = "Graduated"
-
-                    # A graduated student has left the roster: no year-level
-                    # guess, and no section is created for them.
-                    if is_graduated_row:
-                        shs_grade = None
-                        college_year = None
-
-                    # ---- strand / course lookup --------------------------------
-                    # The sheet names a strand (STEM, ABM, ...) for SHS rows and
-                    # a course for the bundled rows. Match the existing records
-                    # by name or code; never invent one behind the admin's back.
-                    strand_obj = None
-                    course_obj = None
-                    # The sheet names a strand (SHS rows) or a course (the
-                    # bundled rows). The column decides which one it is: the
-                    # bundled sheets put the qualification in a "Course"
-                    # column.
-                    if track_strand:
-                        strand_obj = _match_strand(track_strand)
-                        if not strand_obj:
-                            # A bundled sheet may carry the previous TESDA
-                            # qualification title ("Food and Beverage
-                            # Services NC II" before the 2024 rename).
-                            course_obj = _match_course(track_strand)
-                    if sheet_course and not course_obj:
-                        course_obj = _match_course(sheet_course)
-                        if not course_obj and not strand_obj:
-                            strand_obj = _match_strand(sheet_course)
-                    # "Industrial Technologies" is a DepEd *cluster*: one sheet
-                    # value covers several of the school's strands, so it can
-                    # only be matched by hand (as an alias). Counted as
-                    # unmapped for now; the section may still supply the
-                    # strand further down.
-
-                    # ---- place the row in a section ----------------------------
-                    # The school's sheets carry NO Section column - they name
-                    # the strand. The sections are configured with their
-                    # strand, so the row is placed into the section of that
-                    # year level which teaches the strand (or the course for
-                    # a bundled row). The emptiest section takes it.
-                    if not section and not is_graduated_row:
-                        # The sheet is the list of ONE class, and the file
-                        # name says which ("G-11-THESSALONIANS-FBS.csv" is the
-                        # Thessalonians class). The section the admin set up
-                        # is the authority on what that class teaches, so a
-                        # row whose strand fits one of them goes there - and
-                        # a row whose wording names no strand at all (a
-                        # cluster, or a bundled qualification) belongs to the
-                        # class of the file.
-                        if file_section_objs:
-                            chosen = None
-                            if strand_obj:
-                                chosen = next(
-                                    (
-                                        s
-                                        for s in file_section_objs
-                                        if s.strand_id == strand_obj.id
-                                    ),
-                                    None,
-                                )
-                            if chosen is None and course_obj:
-                                chosen = next(
-                                    (
-                                        s
-                                        for s in file_section_objs
-                                        if s.course_id == course_obj.id
-                                    ),
-                                    None,
-                                )
-                            if (
-                                chosen is None
-                                and not strand_obj
-                                and not course_obj
-                            ):
-                                chosen = file_section_objs[0]
-                            if chosen is not None:
-                                section = chosen.name
-                                rows_placed_by_file += 1
-                        if not section and (strand_obj or course_obj):
-                            if level_type == "SHS":
-                                target_year = (
-                                    "Grade 12" if shs_grade == "12" else "Grade 11"
-                                )
-                            elif level_type in ("BUN", "COL"):
-                                target_year = (
-                                    "2nd Year" if college_year == "2" else "1st Year"
-                                )
-                            else:
-                                target_year = ""
-                            placed = _pick_section(
-                                level_type,
-                                target_year,
-                                strand_obj,
-                                course_obj,
-                                section_counts,
-                            )
-                            if placed:
-                                section = placed
-                                rows_placed_by_strand += 1
-                                # Keep the count current, so the next row goes
-                                # to the next emptiest section and the classes
-                                # stay even.
-                                section_counts[placed] = (
-                                    section_counts.get(placed, 0) + 1
-                                )
-                                if len(rows_placed_by_strand_list) < 6:
-                                    rows_placed_by_strand_list.append(
-                                        f"Row {row_num} (LRN {lrn}) -> {placed}"
-                                    )
-
-                    # A row without a section lands in "Unassigned" on the
-                    # Sections page, so it is counted and reported instead of
-                    # disappearing silently.
-                    if section:
-                        rows_with_section += 1
-                    elif len(rows_without_section) < 6:
-                        rows_without_section.append(f"Row {row_num} (LRN {lrn})")
-
-                    # ---- section record ---------------------------------------                    # The import owns its sections: a section that appears in the
-                    # file but not in the system is created, so the class lists
-                    # and the sections page line up with the enrollment sheet.
-                    section_obj = None
-                    if section and not is_graduated_row:
-                        from tracks.models import Section as SectionModel
-
-                        grade_year = ""
-                        if level_type == "SHS":
-                            grade_year = "Grade 12" if shs_grade == "12" else "Grade 11"
-                        elif level_type == "BUN":
-                            grade_year = "2nd Year" if college_year == "2" else "1st Year"
-
-                        section_defaults = {
-                            "level_type": level_type,
-                            "grade_year": grade_year or None,
-                        }
-                        if strand_obj:
-                            section_defaults["strand"] = strand_obj
-                        if course_obj:
-                            section_defaults["course"] = course_obj
-
-                        section_obj, created_section = SectionModel.objects.get_or_create(
-                            name=section, defaults=section_defaults
-                        )
-                        if created_section:
-                            sections_created += 1
-                        else:
-                            # Keep the section's links in step with the file, but
-                            # never overrule a strand the admin already set on
-                            # their own section: the section is the authority on
-                            # which strand a class belongs to.
-                            changed_fields = []
-                            for field, value in section_defaults.items():
-                                if field in ("strand", "course"):
-                                    if getattr(section_obj, f"{field}_id", None):
-                                        continue
-                                if value and getattr(section_obj, field, None) != value:
-                                    setattr(section_obj, field, value)
-                                    changed_fields.append(field)
-                            if changed_fields:
-                                section_obj.save(update_fields=changed_fields)
-                                sections_updated += 1
-
-                    # The section is the authority on what its class teaches:
-                    # a sheet whose wording names no strand (a cluster like
-                    # "Industrial Technologies", or a bundled qualification)
-                    # inherits the strand and the course of the class the
-                    # student is enrolled in.
-                    if section_obj is not None:
-                        if (
-                            not strand_obj
-                            and not course_obj
-                            and getattr(section_obj, "strand_id", None)
-                        ):
-                            strand_obj = section_obj.strand
-                            strands_inherited += 1
-                        if (
-                            not course_obj
-                            and getattr(section_obj, "course_id", None)
-                            and section_obj.level_type in ("BUN", "COL")
-                        ):
-                            course_obj = section_obj.course
-                    if not strand_obj and not course_obj and (track_strand or sheet_course):
-                        unmapped = track_strand or sheet_course
-                        unmapped_strands[unmapped] = (
-                            unmapped_strands.get(unmapped, 0) + 1
-                        )
-                    # A bundled class is a programme (course), an SHS class
-                    # is a strand. When a title matches both - the
-                    # qualification names are shared - the level decides
-                    # which one the student gets.
-                    if level_type in ("BUN", "COL") and course_obj is not None:
-                        strand_obj = None
-                    elif level_type == "SHS" and strand_obj is not None:
-                        course_obj = None
-
-                    # ---- create or update the student -------------------------
-                    # Update in place with only what the sheet actually
-                    # provides. The old behaviour overwrote every field on
-                    # re-import, which wiped tuition balances and statuses.
-                    provided = {
-                        "first_name": first_name,
-                        "last_name": last_name,
-                        "middle_name": middle_name,
-                        "level_type": level_type,
-                        "enrollment_status": enrollment_status,
-                        "shs_grade": shs_grade,
-                        "college_year": college_year,
-                        # The strand the school records (or the bundled
-                        # course); the sheet's own wording is only used when
-                        # the sheet names something the app does not know.
-                        "track_strand": (
-                            strand_obj.name
-                            if strand_obj
-                            else (
-                                course_obj.name
-                                if course_obj
-                                else (track_strand or sheet_course or None)
-                            )
-                        ),
-                        "section": section or None,
-                        "current_grade_level": canonical_grade or None,
-                        "address": address or None,
-                        "gender": gender or None,
-                        "date_of_birth": _parse_dob(dob) if dob else None,
-                        "contact_number": contact_number or None,
-                        "guardian_name": guardian_name or None,
-                        "guardian_contact": guardian_contact or None,
-                        "guardian_address": guardian_address or None,
-                    }
-                    if is_graduated_row:
-                        provided["status"] = "Graduated"
-                        provided["graduated_sy"] = _current_school_year() or None
-                    if strand_obj:
-                        provided["strand"] = strand_obj
-                    if course_obj:
-                        provided["course_fk"] = course_obj
-                        # The plain course name too: the app's forms show it.
-                        provided["course"] = course_obj.name
-                    if row_school_year:
-                        provided["school_year"] = row_school_year
-
-                    # The person this row is about. The school lists some
-                    # students twice in one sheet - the same name, the same
-                    # date of birth, a corrected number on the second line.
-                    person_key = (
-                        (first_name or "").strip().lower(),
-                        (middle_name or "").strip().lower(),
-                        (last_name or "").strip().lower(),
-                        _parse_dob(dob) if dob else None,
-                    )
-                    seen = seen_students.get(person_key)
-                    if seen is not None:
-                        # The same person on a second line: one student, and
-                        # the later line counts.
-                        if lrn and seen.lrn != lrn:
-                            clash = (
-                                Student.objects.filter(lrn=lrn)
-                                .exclude(pk=seen.pk)
-                                .first()
-                            )
-                            if clash:
-                                # The number of the later line already
-                                # belongs to another record - that record is
-                                # the duplicate and goes.
-                                clash.delete()
-                                merged_duplicates += 1
-                            seen.lrn = lrn
-                            upgraded_lrn = True
-                        student = seen
-                    else:
-                        student = Student.objects.filter(lrn=lrn).first()
-                        if student is None:
-                            # The sheet may carry the number with a stray
-                            # quote ("117414100000'") while the roster still
-                            # holds the old form - the same student, one
-                            # character apart.
-                            for variant in (lrn + "'", "'" + lrn):
-                                student = Student.objects.filter(lrn=variant).first()
-                                if student:
-                                    student.lrn = lrn
-                                    upgraded_lrn = True
-                                    break
-                    if student is None and first_name and last_name and dob:
-                        # The same person may already be in the roster under
-                        # another number: the school's sheets list some
-                        # students twice, once with the real LRN and once
-                        # with the number Excel rounded away. The name and
-                        # the date of birth tell them apart.
-                        same_person = Student.objects.filter(
-                            last_name__iexact=last_name,
-                            first_name__iexact=first_name,
-                            date_of_birth=_parse_dob(dob),
-                        ).order_by("id")
-                        if middle_name:
-                            same_person = same_person.filter(
-                                middle_name__iexact=middle_name
-                            )
-                        if used_placeholder:
-                            # This row has no usable LRN - keep the student
-                            # that is already on the roster.
-                            student = same_person.first()
-                        else:
-                            # The row carries a real LRN, but no student has
-                            # it yet: the placeholder of an earlier import
-                            # is upgraded instead of a second student being
-                            # created for the same person.
-                            placeholder_student = same_person.filter(
-                                lrn__startswith="0"
-                            ).first()
-                            if placeholder_student:
-                                student = placeholder_student
-                                student.lrn = lrn
-                                upgraded_lrn = True
-                                placeholder_upgraded += 1
-                            else:
-                                # The roster has this person under another
-                                # number - the school corrected it, so the
-                                # sheet wins.
-                                known = same_person.first()
-                                if known:
-                                    student = known
-                                    student.lrn = lrn
-                                    upgraded_lrn = True
-                                    merged_duplicates += 1
-                    if student:
-                        changed = []
-                        if upgraded_lrn:
-                            changed.append("lrn")
-                        for field, value in provided.items():
-                            if value in (None, ""):
-                                # A graduate must shed the year level they
-                                # finished; other empty cells are left alone.
-                                if not (
-                                    is_graduated_row
-                                    and field in ("shs_grade", "college_year")
-                                ):
-                                    continue
-                            if getattr(student, field, None) != value:
-                                setattr(student, field, value)
-                                changed.append(field)
-                        if changed:
-                            student.save(update_fields=changed)
-                        updated_count += 1
-                    else:
-                        student = Student.objects.create(
-                            lrn=lrn,
-                            **{
-                                k: v for k, v in provided.items() if v not in (None, "")
-                            },
-                        )
-                        created_count += 1
-                    seen_students[person_key] = student
-
-                    # ---- tuition ledger ---------------------------------------
-                    # A student imported with a fee gets their fee set and, if
-                    # the sheet also carries an Amount Paid, a payment row in
-                    # that school year's ledger. Other years' rows are never
-                    # touched, and re-importing does not stack a second row
-                    # for the same year.
-                    if tuition_fee is not None and not is_graduated_row:
-                        from tuition.models import TuitionPayment as _TuitionPayment
-
-                        if tuition_paid_amount > tuition_fee:
-                            warnings.append(
-                                f"Row {row_num}: amount paid ({tuition_paid_amount}) is more than "
-                                f"the tuition fee ({tuition_fee}) - the excess was not recorded."
-                            )
-                            tuition_paid_amount = tuition_fee
-
-                        # The balance is the fee minus what is already paid:
-                        # the sheet's Amount Paid is that year's TOTAL, so it
-                        # replaces the row rather than adding to it, and only
-                        # the other years' payments are added on top.
-                        year_rows = _TuitionPayment.objects.filter(
-                            student=student, school_year=row_school_year
-                        )
-                        year_paid = year_rows.aggregate(_s=Sum("amount"))["_s"] or Decimal("0")
-                        other_years_paid = (
-                            _TuitionPayment.objects.filter(student=student)
-                            .exclude(school_year=row_school_year)
-                            .aggregate(_s=Sum("amount"))["_s"]
-                            or Decimal("0")
-                        )
-                        effective_year_paid = (
-                            tuition_paid_amount if tuition_paid_amount > 0 else year_paid
-                        )
-
-                        student.custom_tuition_fee = tuition_fee
-                        student.tuition_balance = max(
-                            Decimal("0"),
-                            tuition_fee - other_years_paid - effective_year_paid,
-                        )
-                        student.save(
-                            update_fields=["custom_tuition_fee", "tuition_balance"]
-                        )
-
-                        if tuition_paid_amount > 0:
-                            existing = (
-                                _TuitionPayment.objects.filter(
-                                    student=student, school_year=row_school_year
-                                )
-                                .order_by("-id")
-                                .first()
-                            )
-                            if existing:
-                                # The sheet states the year's total paid, so
-                                # it REPLACES the row's amount - adding it
-                                # again would double-count on every re-import.
-                                existing.amount = tuition_paid_amount
-                                existing.notes = "Enrollment import (updated)"
-                                existing.save(update_fields=["amount", "notes"])
-                            else:
-                                _TuitionPayment.objects.create(
-                                    student=student,
-                                    school_year=row_school_year,
-                                    amount=tuition_paid_amount,
-                                    method=tuition_method,
-                                    payment_method=tuition_method,
-                                    payment_date=timezone.localdate(),
-                                    notes="Enrollment import",
-                                    remarks="Initial payment from enrollment import",
-                                )
-
-                except Exception as e:
-                    errors.append(f"Row {row_num}: {str(e)}")
-                finally:
-                    # One row is done (processed, skipped or failed) - the
-                    # loading screen polls this while the request runs.
-                    if progress_id:
-                        entry = _BULK_IMPORT_PROGRESS.get(progress_id)
-                        if entry is not None:
-                            entry["done"] = min(entry["total"], entry["done"] + 1)
-
-            if progress_id and progress_id in _BULK_IMPORT_PROGRESS:
-                _BULK_IMPORT_PROGRESS[progress_id]["finished"] = True
-                _BULK_IMPORT_PROGRESS[progress_id]["summary"] = {
-                    "created": created_count,
-                    "updated": updated_count,
-                    "skipped": skipped_count,
-                    "errors": len(errors),
-                }
-
+            summary.update({
+                "headers_found": [str(h) for h in
+                                  (sheet.get("rows") or [[]])[0]
+                                  if h not in (None, "")],
+                "detected_columns": preview.get("detected_columns", {}),
+                "sections_named_in_file": _sections_named_in_file(file.name or ""),
+                "sections_updated": summary.get("sections_updated", 0),
+                "rows_placed_by_file": 0,
+                "rows_placed_by_strand_sample": [],
+                "rows_with_placeholder_lrn": summary.get("rows_with_placeholder_lrn", 0),
+            })
+            return Response(summary)
+        except Exception as exc:
             return Response(
-                {
-                    "success": True,
-                    "message": f"Successfully processed {created_count + updated_count} students",
-                    "created_count": created_count,
-                    "updated_count": updated_count,
-                    "skipped_count": skipped_count,
-                    "total_rows_processed": row_num - 1,
-                    # Sections are created from the file, so the class lists
-                    # match the enrollment sheet without manual setup.
-                    "sections_created": sections_created,
-                    "sections_updated": sections_updated,
-                    # What the importer understood, so a file whose columns
-                    # are named differently can be diagnosed at a glance.
-                    "headers_found": headers,
-                    "detected_columns": hmap,
-                    "rows_with_section": rows_with_section,
-                    # Rows that had no Section column and were placed into a
-                    # section from the strand their sheet names.
-                    "rows_placed_by_strand": rows_placed_by_strand,
-                    "rows_placed_by_strand_sample": rows_placed_by_strand_list,
-                    # Rows that were placed into the class their FILE NAME
-                    # names ("ATS 1A", "HRS 1B", "Thessalonians").
-                    "rows_placed_by_file": rows_placed_by_file,
-                    # The classes the file name named.
-                    "sections_named_in_file": file_sections,
-                    # Rows that had no usable LRN and got a placeholder.
-                    "rows_with_placeholder_lrn": placeholder_lrns,
-                    # Placeholders that were replaced by the real LRN.
-                    "placeholders_upgraded": placeholder_upgraded,
-                    # Rows that named a student the sheet had already listed.
-                    "rows_merged_duplicates": merged_duplicates,
-                    "rows_without_section": rows_without_section,
-                    # Strand/course names in the sheet that do not match any
-                    # strand the school has. Add them as aliases on the right
-                    # strand (or create the strand) and upload again.
-                    "unmapped_strands": unmapped_strands,
-                    # Students whose strand came from their section because the
-                    # sheet used a cluster name ("Industrial Technologies").
-                    "strands_inherited_from_section": strands_inherited,
-                    "warnings": warnings[:20] if warnings else [],
-                    "errors": errors[:20] if errors else [],  # Limit errors to first 20
-                }
-            )
-
-        except Exception as e:
-            return Response(
-                {"success": False, "error": str(e)},
+                {"success": False, "error": str(exc)},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
@@ -3179,7 +2033,7 @@ class StudentDocumentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
         return Response(serializer.data)
 
 
-class DormBuildingViewSet(viewsets.ModelViewSet):
+class DormBuildingViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """Dorm building management"""
 
     queryset = (
@@ -3225,7 +2079,7 @@ class DormBuildingViewSet(viewsets.ModelViewSet):
         )
 
 
-class DormRoomViewSet(viewsets.ModelViewSet):
+class DormRoomViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """Dorm room management"""
 
     queryset = (
@@ -3272,7 +2126,7 @@ class DormRoomViewSet(viewsets.ModelViewSet):
         return Response(serializer.data)
 
 
-class DormAssignmentViewSet(viewsets.ModelViewSet):
+class DormAssignmentViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """Dorm assignment management"""
 
     queryset = DormAssignment.objects.all()
@@ -3314,7 +2168,7 @@ class DormAssignmentViewSet(viewsets.ModelViewSet):
         )
 
 
-class DormPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
+class DormPaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelViewSet):
     """Dorm payment management"""
 
     queryset = DormPayment.objects.all()
@@ -3411,7 +2265,7 @@ class ProductViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
         )
 
 
-class SaleViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
+class SaleViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelViewSet):
     """Sales management"""
 
     queryset = Sale.objects.all().order_by("-created_at")
@@ -3448,13 +2302,18 @@ class SaleViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
             else:
                 queryset = queryset.filter(payment_status=payment_status)
 
-        return queryset
+        return scope_queryset(queryset, self.request.user)
 
     def create(self, request, *args, **kwargs):
         """Override create to return proper serialized sale"""
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         sale = serializer.save()
+        if sale.student_id:
+            sale.campus = enforce_payment_campus(request, sale.student, request.data)
+        else:
+            sale.campus = resolve_payment_campus(request, request.data)
+        sale.save(update_fields=["campus"])
         # Attribute the sale to the register (Electron X-Device-Id) and the
         # logged-in staff account. Done post-save because the create
         # serializer builds the row itself and does not accept extra fields;
@@ -3582,14 +2441,14 @@ class SaleViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
         )
 
 
-class TuitionPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
+class TuitionPaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelViewSet):
     """Tuition payment management - handles payments and updates student balance"""
 
     serializer_class = TuitionPaymentSerializer
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return TuitionPayment.objects.all().select_related("student").order_by("-date")
+        return scope_queryset(TuitionPayment.objects.all().select_related("student").order_by("-date"), self.request.user)
 
     def _ensure_unique_reference(self, payment):
         """The RCT reference is minted as max+1; two cashiers settling at the
@@ -3749,6 +2608,7 @@ class TuitionPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
         with transaction.atomic():
             try:
                 student = Student.objects.select_for_update().get(id=student_id)
+                campus = enforce_payment_campus(request, student, request.data)
             except Student.DoesNotExist:
                 return Response(
                     {"error": "Student not found"}, status=status.HTTP_404_NOT_FOUND
@@ -3816,6 +2676,7 @@ class TuitionPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
                     # failing the payment on the school's busiest day.
                     payment_kwargs = dict(
                         student=student,
+                        campus=campus,
                         amount=this_payment,
                         method=method,
                         reference_number=ref_number,
@@ -3905,6 +2766,7 @@ class TuitionPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
 
             payment_kwargs = dict(
                 student=student,
+                campus=campus,
                 amount=amount,
                 method=method,
                 gcash_number=gcash_number or None,
@@ -4139,7 +3001,7 @@ class TuitionPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
 # ============== GRADUATION VIEWSETS ==============
 
 
-class GraduationEventViewSet(viewsets.ModelViewSet):
+class GraduationEventViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """Graduation event management"""
 
     queryset = GraduationEvent.objects.all().order_by("-event_date")
@@ -4210,7 +3072,7 @@ class GraduationEventViewSet(viewsets.ModelViewSet):
         if status:
             queryset = queryset.filter(status=status)
 
-        return queryset.order_by("-event_date")
+        return scope_queryset(queryset.order_by("-event_date"), self.request.user)
 
     @action(detail=True, methods=["get"])
     def statistics(self, request, pk=None):
@@ -4227,7 +3089,7 @@ class GraduationEventViewSet(viewsets.ModelViewSet):
         )
 
 
-class StudentGraduationViewSet(viewsets.ModelViewSet):
+class StudentGraduationViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """Student graduation management"""
 
     queryset = StudentGraduation.objects.all().order_by("-registration_date")
@@ -4261,7 +3123,7 @@ class StudentGraduationViewSet(viewsets.ModelViewSet):
         if event_id:
             queryset = queryset.filter(graduation_event_id=event_id)
 
-        return queryset.order_by("-registration_date")
+        return scope_queryset(queryset.order_by("-registration_date"), self.request.user)
 
     @action(detail=False, methods=["post"])
     def bulk_enroll(self, request):
@@ -4365,7 +3227,7 @@ class StudentGraduationViewSet(viewsets.ModelViewSet):
         )
 
 
-class GraduationPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
+class GraduationPaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelViewSet):
     """Graduation payment management"""
 
     queryset = GraduationPayment.objects.all().order_by("-payment_date")
@@ -4398,6 +3260,7 @@ class GraduationPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
 
         try:
             student_graduation = StudentGraduation.objects.get(id=student_graduation_id)
+            campus = enforce_payment_campus(request, student_graduation.student, request.data)
         except StudentGraduation.DoesNotExist:
             return Response(
                 {"error": "Student graduation record not found"},
@@ -4420,6 +3283,7 @@ class GraduationPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
 
         with transaction.atomic():
             payment = GraduationPayment.objects.create(
+                campus=campus,
                 student_graduation=student_graduation,
                 graduation_event=student_graduation.graduation_event,
                 student=student_graduation.student,
@@ -4507,7 +3371,7 @@ class AssessmentTypeViewSet(viewsets.ModelViewSet):
         return Response(serializer.data)
 
 
-class StudentAssessmentViewSet(viewsets.ModelViewSet):
+class StudentAssessmentViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """Student assessment management"""
 
     queryset = StudentAssessment.objects.all().order_by("-date_assessed")
@@ -4652,7 +3516,7 @@ class StudentAssessmentViewSet(viewsets.ModelViewSet):
         )
 
 
-class AssessmentPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
+class AssessmentPaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelViewSet):
     """Assessment payment management"""
 
     queryset = AssessmentPayment.objects.all().order_by("-payment_date")
@@ -4702,9 +3566,11 @@ class AssessmentPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
             )
 
         # Store previous balance before payment
+        campus = enforce_payment_campus(request, assessment.student, request.data)
         previous_balance = float(assessment.balance)
 
         payment = AssessmentPayment.objects.create(
+            campus=campus,
             assessment=assessment,
             student=assessment.student,
             assessment_type=assessment.assessment_type,
@@ -4841,7 +3707,7 @@ class AssessmentPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
 # ============== TOUR VIEWSETS ==============
 
 
-class EducationalTourViewSet(viewsets.ModelViewSet):
+class EducationalTourViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """Educational tour management"""
 
     queryset = EducationalTour.objects.all().order_by("-tour_date")
@@ -4889,7 +3755,7 @@ class EducationalTourViewSet(viewsets.ModelViewSet):
         )
 
 
-class TourEnrollmentViewSet(viewsets.ModelViewSet):
+class TourEnrollmentViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """Tour enrollment management"""
 
     queryset = TourEnrollment.objects.all().order_by("-enrollment_date")
@@ -5067,7 +3933,7 @@ class TourEnrollmentViewSet(viewsets.ModelViewSet):
         )
 
 
-class TourPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
+class TourPaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelViewSet):
     """Tour payment management"""
 
     queryset = TourPayment.objects.all().order_by("-payment_date")
@@ -5119,6 +3985,7 @@ class TourPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
             )
 
         payment = TourPayment.objects.create(
+            campus=enforce_payment_campus(request, enrollment.student, request.data),
             enrollment=enrollment,
             tour=enrollment.tour,
             student=enrollment.student,
@@ -5265,6 +4132,35 @@ class TourPaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
 # ============== REVENUE VIEWSET ==============
 
 
+def _revenue_breakdowns(sources):
+    """Aggregate filtered revenue querysets by campus and by level."""
+    from collections import defaultdict
+
+    by_campus = defaultdict(lambda: {"code": "", "name": "", "total": 0.0, "count": 0})
+    by_level = defaultdict(lambda: {"level": "", "total": 0.0, "count": 0})
+    for queryset, amount_field, level_field in sources:
+        rows = queryset.values_list(
+            "campus__code", "campus__name", level_field, amount_field
+        )
+        for code, name, level, amount in rows:
+            value = float(amount or 0)
+            campus_key = code or "UNASSIGNED"
+            entry = by_campus[campus_key]
+            entry["code"] = campus_key
+            entry["name"] = name or "Unassigned"
+            entry["total"] += value
+            entry["count"] += 1
+            level_key = to_campus_level(level) if level else "WALK-IN"
+            item = by_level[level_key]
+            item["level"] = level_key
+            item["total"] += value
+            item["count"] += 1
+    return (
+        sorted(by_campus.values(), key=lambda x: -x["total"]),
+        sorted(by_level.values(), key=lambda x: -x["total"]),
+    )
+
+
 class RevenueViewSet(viewsets.ViewSet):
     """Revenue dashboard and reporting"""
 
@@ -5318,11 +4214,26 @@ class RevenueViewSet(viewsets.ViewSet):
         # matched neither branch and vanished from Revenue entirely even though
         # the money was collected. They are recovered here, with the type parsed
         # back out of the free-text remarks ("Miscellaneous - Type - B Uniform").
+        # Every Payment row not attached to a POS sale is money actually
+        # collected: walk-ins, miscellaneous collections AND settlements of a
+        # StudentCharge (whose payment_type is the item name, e.g. "Diploma").
+        # Filtering by a fixed list of payment_types used to hide those
+        # settlements from Revenue and Staff Revenue. A Payment linked to a
+        # sale is already counted through Sale.amount_paid above, so it is
+        # deliberately excluded here to avoid double-counting.
         general_payments = Payment.objects.filter(
-            Q(payment_type__in=['Miscellaneous', 'Laboratory', 'Assessment', 'Other', 'Graduation'])
-            | Q(is_walk_in=True, sale__isnull=True)
-            | Q(payment_type__isnull=True, sale__isnull=True, is_walk_in=False)
+            sale__isnull=True
         ).select_related("student")
+
+        # Reports honour the same campus boundary as the rest of the API.
+        campus_ids = campus_ids_for_request(request)
+        pos_sales = pos_sales.filter(campus_id__in=campus_ids)
+        tuition_payments = tuition_payments.filter(campus_id__in=campus_ids)
+        assessment_payments = assessment_payments.filter(campus_id__in=campus_ids)
+        dorm_payments = dorm_payments.filter(campus_id__in=campus_ids)
+        tour_payments = tour_payments.filter(campus_id__in=campus_ids)
+        graduation_payments = graduation_payments.filter(campus_id__in=campus_ids)
+        general_payments = general_payments.filter(campus_id__in=campus_ids)
 
         # Filter POS sales
         if revenue_type == "" or revenue_type == "pos":
@@ -5647,6 +4558,13 @@ class RevenueViewSet(viewsets.ViewSet):
                         "amount": float(payment.amount),
                         "method": payment.payment_method,
                         "reference": _or_no(payment.reference_number, payment.created_at, payment.id),
+                        # Needed by Staff Revenue: it scopes rows to the
+                        # cashier's own register. Without this key every
+                        # general payment (including charge settlements) was
+                        # filtered out of that page.
+                        "terminal": (
+                            payment.terminal.name or payment.terminal.device_id
+                        ) if payment.terminal else None,
                         "products": [
                             {
                                 "name": payment.remarks.strip() if payment.remarks else payment.payment_type or "General Payment",
@@ -5666,24 +4584,12 @@ class RevenueViewSet(viewsets.ViewSet):
         # Uses the same filtered querysets as the list so the date range,
         # search and type filters apply to the figures, not just the rows.
         total_pos = pos_sales.aggregate(t=Sum("amount_paid"))["t"] or 0
-        total_tuition = (
-            TuitionPayment.objects.aggregate(Sum("amount"))["amount__sum"] or 0
-        )
-        total_assessment = (
-            AssessmentPayment.objects.aggregate(Sum("amount"))["amount__sum"] or 0
-        )
-        total_dorm = DormPayment.objects.aggregate(Sum("amount"))["amount__sum"] or 0
-        total_tour = TourPayment.objects.aggregate(Sum("amount"))["amount__sum"] or 0
-        total_graduation = (
-            GraduationPayment.objects.aggregate(Sum("amount"))["amount__sum"] or 0
-        )
-        total_general = (
-            Payment.objects.filter(
-                Q(payment_type__in=['Miscellaneous', 'Laboratory', 'Assessment', 'Other', 'Graduation'])
-                | Q(is_walk_in=True, sale__isnull=True)
-                | Q(payment_type__isnull=True, sale__isnull=True, is_walk_in=False)
-            ).aggregate(Sum("amount"))["amount__sum"] or 0
-        )
+        total_tuition = tuition_payments.aggregate(t=Sum("amount"))["t"] or 0
+        total_assessment = assessment_payments.aggregate(t=Sum("amount"))["t"] or 0
+        total_dorm = dorm_payments.aggregate(t=Sum("amount"))["t"] or 0
+        total_tour = tour_payments.aggregate(t=Sum("amount"))["t"] or 0
+        total_graduation = graduation_payments.aggregate(t=Sum("amount"))["t"] or 0
+        total_general = general_payments.aggregate(t=Sum("amount"))["t"] or 0
         total_revenue = (
             total_pos
             + total_tuition
@@ -5720,6 +4626,7 @@ class RevenueViewSet(viewsets.ViewSet):
                 "staff_names": [],
                 "pos": Decimal("0"),
                 "tuition": Decimal("0"),
+                "general": Decimal("0"),
                 "transactions": 0,
             })
             if staff_name and staff_name not in b["staff_names"]:
@@ -5766,6 +4673,26 @@ class RevenueViewSet(viewsets.ViewSet):
                 b["tuition"] += r["tuition_sum"] or Decimal("0")
                 b["transactions"] += r["txn"]
 
+        if revenue_type in ("", "general"):
+            for r in (
+                general_payments.values(
+                    "terminal__device_id",
+                    "terminal__name",
+                    "created_by__first_name",
+                    "created_by__last_name",
+                    "created_by__username",
+                )
+                .annotate(general_sum=Sum("amount"), txn=Count("id"))
+            ):
+                device_id = r["terminal__device_id"]
+                b = _bucket(
+                    device_id,
+                    _display_name(device_id, r["terminal__name"]),
+                    _staff_name(r["created_by__first_name"], r["created_by__last_name"], r["created_by__username"]),
+                )
+                b["general"] += r["general_sum"] or Decimal("0")
+                b["transactions"] += r["txn"]
+
         # "Unassigned" sorts last; the rest alphabetical so Terminal 1..N
         # read in order.
         by_terminal = sorted(
@@ -5776,7 +4703,8 @@ class RevenueViewSet(viewsets.ViewSet):
                     "staff_names": sorted(b["staff_names"]),
                     "pos": float(b["pos"]),
                     "tuition": float(b["tuition"]),
-                    "total": float(b["pos"] + b["tuition"]),
+                    "general": float(b["general"]),
+                    "total": float(b["pos"] + b["tuition"] + b["general"]),
                     "transactions": b["transactions"],
                 }
                 for b in buckets.values()
@@ -5786,16 +4714,12 @@ class RevenueViewSet(viewsets.ViewSet):
 
         # Count transactions
         pos_count = pos_sales.count()
-        tuition_count = TuitionPayment.objects.count()
-        assessment_count = AssessmentPayment.objects.count()
-        dorm_count = DormPayment.objects.count()
-        tour_count = TourPayment.objects.count()
-        graduation_count = GraduationPayment.objects.count()
-        general_count = Payment.objects.filter(
-            Q(payment_type__in=['Miscellaneous', 'Laboratory', 'Assessment', 'Other', 'Graduation'])
-            | Q(is_walk_in=True, sale__isnull=True)
-            | Q(payment_type__isnull=True, sale__isnull=True, is_walk_in=False)
-        ).count()
+        tuition_count = tuition_payments.count()
+        assessment_count = assessment_payments.count()
+        dorm_count = dorm_payments.count()
+        tour_count = tour_payments.count()
+        graduation_count = graduation_payments.count()
+        general_count = general_payments.count()
         total_transactions = (
             pos_count
             + tuition_count
@@ -5806,12 +4730,36 @@ class RevenueViewSet(viewsets.ViewSet):
             + general_count
         )
 
+        campus_breakdown, level_breakdown = _revenue_breakdowns([
+            (pos_sales, "amount_paid", "student__level_type"),
+            (tuition_payments, "amount", "student__level_type"),
+            (assessment_payments, "amount", "student__level_type"),
+            (dorm_payments, "amount", "assignment__student__level_type"),
+            (tour_payments, "amount", "student__level_type"),
+            (graduation_payments, "amount", "student__level_type"),
+            (general_payments, "amount", "student__level_type"),
+        ])
+
         return Response(
             {
                 "revenue": revenue_list,
+                "by_campus": campus_breakdown,
+                "by_level": level_breakdown,
                 # Cross-terminal aggregation is admin-only data: a cashier
                 # login must not learn the takings of other registers.
-                "by_terminal": by_terminal if request.user.is_superuser else [],
+                # Staff must not learn other registers' takings, but they do
+                # need their OWN terminal's row ( otherwise their Revenue page
+                # cards are permanently zero).
+                "by_terminal": (
+                    by_terminal if request.user.is_superuser
+                    else [
+                        t for t in by_terminal
+                        if t["terminal_name"] == (
+                            (lambda term: (term.name or term.device_id)
+                             if term else "Unassigned")(resolve_terminal(request))
+                        )
+                    ]
+                ),
                 "totals": {
                     "total_revenue": float(total_revenue),
                     "total_pos": float(total_pos),
@@ -6284,7 +5232,7 @@ class RevenueViewSet(viewsets.ViewSet):
         )
 
 
-class PaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
+class PaymentViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelViewSet):
     """Payment CRUD for Miscellaneous/Laboratory/Assessment/Other (non-tuition) payments"""
 
     permission_classes = [IsAuthenticated]
@@ -6316,7 +5264,7 @@ class PaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
                 | Q(student__lrn__icontains=search)
             )
 
-        return queryset
+        return scope_queryset(queryset, self.request.user)
 
     @action(detail=False, methods=["get"])
     def ledger(self, request):
@@ -6416,7 +5364,7 @@ class PaymentViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
         return PaymentSerializer
 
 
-class StudentChargeViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
+class StudentChargeViewSet(CampusScopedMixin, SuperUserDeleteMixin, viewsets.ModelViewSet):
     """Outstanding per-item balances (created when the cashier takes a partial payment)."""
 
     serializer_class = StudentChargeSerializer
@@ -6440,7 +5388,7 @@ class StudentChargeViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
             queryset = queryset.filter(student_id=student_id)
         if outstanding:
             queryset = queryset.exclude(status="paid")
-        return queryset
+        return scope_queryset(queryset, self.request.user)
 
     @action(detail=True, methods=["post"])
     def pay(self, request, pk=None):
@@ -6480,6 +5428,7 @@ class StudentChargeViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
 
         method = request.data.get("payment_method") or "Cash"
         Payment.objects.create(
+            campus=enforce_payment_campus(request, charge.student, request.data),
             student=charge.student,
             amount=amount,
             payment_method=method,
@@ -6564,7 +5513,7 @@ class StudentChargeViewSet(SuperUserDeleteMixin, viewsets.ModelViewSet):
         )
 
 
-class TerminalViewSet(viewsets.ReadOnlyModelViewSet):
+class TerminalViewSet(CampusScopedMixin, viewsets.ReadOnlyModelViewSet):
     """POS terminals registered from Electron device ids.
 
     `current` resolves the calling device from its X-Device-Id header, so the
@@ -6623,7 +5572,7 @@ class AdviserViewSet(viewsets.ModelViewSet):
         return qs
 
 
-class DisbursementViewSet(viewsets.ModelViewSet):
+class DisbursementViewSet(CampusScopedMixin, viewsets.ModelViewSet):
     """Register expenses the cashier logs as they happen.
 
     Cashiers see and manage only their own entries; superusers see all.
@@ -6639,7 +5588,7 @@ class DisbursementViewSet(viewsets.ModelViewSet):
         date = self.request.query_params.get("date")
         if date:
             qs = qs.filter(date=date)
-        return qs
+        return scope_queryset(qs, self.request.user)
 
     def perform_create(self, serializer):
         serializer.save(created_by=self.request.user)

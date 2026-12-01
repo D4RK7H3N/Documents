@@ -1,6 +1,7 @@
 import axios from 'axios'
 import { startRequestLoading, endRequestLoading } from '../context/LoadingContext'
 import { storage } from './storage'
+import { getActiveCampusId } from './activeCampus'
 
 // Single API client: the browser only ever talks to the current origin's
 // /api/* paths (https://sms.darkzhub.asia/api/* in production). The vite dev
@@ -61,9 +62,41 @@ if (window.electronAPI?.getDeviceId) {
 apiClient.interceptors.request.use(
   async (config) => {
     startRequestLoading()
-    const token = await storage.get('authToken')
-    if (token) {
-      config.headers.Authorization = `Token ${token}`
+    // Never send a (possibly stale) token to the login endpoint. DRF's
+    // TokenAuthentication rejects an invalid token during initial(), before
+    // LoginViewSet ever checks the submitted credentials, so a leftover token
+    // in localStorage turns every login attempt into "Invalid token" 401s.
+    if (config.url?.includes('/api/auth/login/')) {
+      delete config.headers.Authorization
+    } else {
+      const token = await storage.get('authToken')
+      if (token) {
+        config.headers.Authorization = `Token ${token}`
+      }
+    }
+    // The header selector chooses the campus every request is scoped to.
+    // GETs use ?campus; writes carry it in the body so payment/enrollment
+    // validation can check the campus's level permissions.
+    const campusId = getActiveCampusId()
+    // Student-linked payments already know the student's campus; the global
+    // header selection is for reports/imports and must not override it.
+    // Walk-ins have no student, so they still use the selector (or require
+    // an explicit campus for multi-campus users).
+    const studentKeys = ['student', 'student_id', 'enrollment_id',
+      'student_graduation_id', 'assessment_id']
+    const payload = config.data
+    const studentLinked =
+      /\/api\/charges\/\d+\/pay\//.test(config.url || '') ||
+      (payload && typeof payload === 'object' && !(payload instanceof FormData) &&
+        studentKeys.some(k => k in payload))
+    if (campusId && !studentLinked && !config.url?.includes('/api/auth/login/')) {
+      if (!config.method || config.method.toLowerCase() === 'get') {
+        config.params = { ...(config.params || {}), campus: campusId }
+      } else if (config.data instanceof FormData) {
+        if (!config.data.has('campus')) config.data.append('campus', campusId)
+      } else if (config.data && typeof config.data === 'object') {
+        config.data = { ...config.data, campus: campusId }
+      }
     }
     return config
   },
@@ -181,6 +214,10 @@ apiClient.interceptors.response.use((response) => {
 })
 
 // Auth APIs (return full response for AuthContext compatibility)
+export const campusAPI = {
+  list: () => data(apiClient.get('/api/campuses/')),
+}
+
 export const authAPI = {
   login: (username, password) => apiClient.post('/api/auth/login/', { username, password }),
   logout: async () => {
@@ -228,6 +265,15 @@ bulkUpload: (formData) => data(apiClient.post('/api/students/bulk_upload/', form
        headers: { 'Content-Type': 'multipart/form-data' },
        // A 500-student sheet takes ~10s on the server; the default 15s timeout
        // would cut the request off mid-import and look like a failure.
+       timeout: 300000,
+     })),
+     // Two-step import used by the dialog: parse first, show an editable
+     // confirmation screen, then commit only what the operator approved.
+     importPreview: (formData) => data(apiClient.post('/api/students/bulk_upload/preview/', formData, {
+       headers: { 'Content-Type': 'multipart/form-data' },
+       timeout: 300000,
+     })),
+     importCommit: (payload) => data(apiClient.post('/api/students/bulk_upload/commit/', payload, {
        timeout: 300000,
      })),
      // Live count for the importing screen: the import registers itself under

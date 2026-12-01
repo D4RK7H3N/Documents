@@ -7,6 +7,7 @@ import * as XLSX from 'xlsx'
 import { academicAPI, studentsAPI, bulkSectionAPI } from '../services/api'
 import SectionPicker from '../components/SectionPicker'
 import { useAuth } from '../context/AuthContext'
+import { useCampus } from '../context/CampusContext'
 import { startGlobalLoading, stopGlobalLoading, updateGlobalLoading } from '../context/LoadingContext'
 import StudentSectionReport from '../components/StudentSectionReport'
 import { isElectron, printNode } from '../utils/printDocument'
@@ -66,6 +67,18 @@ export default function SectionsPage() {
   const [importResult, setImportResult] = useState(null)
   const [importRowCount, setImportRowCount] = useState(0)
   const importInputRef = useRef(null)
+  // Two-step import: parse -> editable confirmation -> commit.
+  const [importStep, setImportStep] = useState('upload')
+  const [importPreviewData, setImportPreviewData] = useState(null)
+  const [activeSheet, setActiveSheet] = useState('')
+  const [editedRecords, setEditedRecords] = useState([])
+  const [sheetDefaults, setSheetDefaults] = useState({})
+  // The import campus is explicit — the backend never falls back to a default.
+  const { campuses: importCampuses } = useCampus()
+  const [importCampusId, setImportCampusId] = useState('')
+  useEffect(() => {
+    if (importCampuses.length === 1) setImportCampusId(String(importCampuses[0].id))
+  }, [importCampuses])
 
   const [showAdd, setShowAdd] = useState(false)
   const [addForm, setAddForm] = useState({ name: '', grade_level: '', track: '' })
@@ -520,47 +533,68 @@ export default function SectionsPage() {
     XLSX.writeFile(wb, 'student_import_template.xlsx')
   }
 
-  const handleImportFile = async () => {
+  // Step 1: parse the file and let the operator inspect what was understood.
+  // Nothing is written until handleImportCommit runs.
+  const handlePreviewFile = async (campusOverride) => {
     if (!importFile) return
+    const chosenCampus = campusOverride || importCampusId ||
+      (importCampuses.length === 1 ? String(importCampuses[0].id) : '')
+    if (!chosenCampus) {
+      showToast('Choose the campus to import into', 'error')
+      return
+    }
     if (importFile.size > 10 * 1024 * 1024) {
       showToast('File size exceeds the 10MB limit', 'error')
       return
     }
-    // A big sheet takes a while on the server. Count the rows first so the
-    // app can show the loading screen with a useful message.
-    let rowCount = importRowCount || 0
-    if (rowCount === 0) {
-      try {
-        const buf = await importFile.arrayBuffer()
-        const wb = XLSX.read(buf, { type: 'array' })
-        const sheet = wb.SheetNames.includes('Student Data Enrollment')
-          ? wb.Sheets['Student Data Enrollment']
-          : wb.Sheets[wb.SheetNames[0]]
-        const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, blankrows: false })
-        rowCount = Math.max(0, rows.length - 1)
-        setImportRowCount(rowCount)
-      } catch {
-        rowCount = 0
-      }
-    }
-    const big = rowCount > BIG_IMPORT_ROWS
-    if (big) startGlobalLoading(`Importing ${rowCount} students — please wait`)
+    setImportCampusId(String(chosenCampus))
     setImportLoading(true)
     setImportResult(null)
-    // The server counts the rows it has processed; while the import request
-    // is running the loading screen polls that count, so a long import shows
-    // movement instead of a static spinner.
+    try {
+      const formData = new FormData()
+      formData.append('file', importFile)
+      formData.append('campus', String(chosenCampus))
+      const preview = await studentsAPI.importPreview(formData)
+      if (!preview?.success) {
+        setImportResult({ success: false, error: preview?.error || 'Could not read the file' })
+        showToast('Could not read the file', 'error')
+        return
+      }
+      setImportPreviewData(preview)
+      setEditedRecords(preview.records || [])
+      const defaults = {}
+      ;(preview.sheets || []).forEach(s => { defaults[s.sheet] = { ...(s.defaults || {}) } })
+      setSheetDefaults(defaults)
+      const first = (preview.sheets || []).find(s => !s.skipped_reason)
+      setActiveSheet(first?.sheet || '')
+      setImportStep('review')
+      showToast(`${preview.totals?.records || 0} students ready to review`, 'success')
+    } catch (err) {
+      setImportResult({ success: false, error: err?.response?.data?.error || 'Could not read the file' })
+      showToast('Could not read the file', 'error')
+    } finally {
+      setImportLoading(false)
+    }
+  }
+
+  // Step 2: commit exactly the rows the operator reviewed and edited.
+  const handleImportCommit = async () => {
+    if (!editedRecords.length) return
+    setImportLoading(true)
+    setImportResult(null)
+    const big = editedRecords.length > BIG_IMPORT_ROWS
+    if (big) startGlobalLoading(`Importing ${editedRecords.length} students — please wait`)
     const progressId = typeof crypto !== 'undefined' && crypto.randomUUID
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(36).slice(2)}`
     let pollTimer = null
-    const stopPolling = () => {
-      if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
-    }
+    const stopPolling = () => { if (pollTimer) { clearInterval(pollTimer); pollTimer = null } }
     try {
-      const formData = new FormData()
-      formData.append('file', importFile)
-      formData.append('progress_id', progressId)
+      const payload = {
+        progress_id: progressId,
+        campus: importCampusId,
+        records: editedRecords.map(r => ({ sheet: r.sheet, row: r.row, values: r.values })),
+      }
       if (big) {
         pollTimer = setInterval(async () => {
           try {
@@ -568,18 +602,19 @@ export default function SectionsPage() {
             if (!p || !p.total) return
             updateGlobalLoading(`Importing ${p.total} students — ${p.done} of ${p.total} done`)
             if (p.finished) stopPolling()
-          } catch {
-            stopPolling()
-          }
+          } catch { stopPolling() }
         }, 1500)
       }
-      const res = await studentsAPI.bulkUpload(formData)
+      const res = await studentsAPI.importCommit(payload)
       setImportResult(res)
       showToast(res?.message || 'Import finished', res?.success ? 'success' : 'error')
       if (res?.success) {
         await fetchData()
         setImportFile(null)
         setImportRowCount(0)
+        setImportPreviewData(null)
+        setEditedRecords([])
+        setImportStep('upload')
         if (importInputRef.current) importInputRef.current.value = ''
       }
     } catch (err) {
@@ -590,6 +625,28 @@ export default function SectionsPage() {
       setImportLoading(false)
       if (big) stopGlobalLoading()
     }
+  }
+
+  const updateRecord = (index, field, value) => {
+    setEditedRecords(prev => prev.map((r, i) => i === index
+      ? {
+          ...r,
+          values: { ...r.values, [field]: value },
+          // A corrected cell no longer needs its old warning.
+          issues: (r.issues || []).filter(issue => issue.field !== field),
+        }
+      : r))
+  }
+
+  const applySheetDefault = (sheet, field, value) => {
+    setSheetDefaults(prev => ({ ...prev, [sheet]: { ...(prev[sheet] || {}), [field]: value } }))
+    setEditedRecords(prev => prev.map(r => r.sheet === sheet
+      ? {
+          ...r,
+          values: { ...r.values, [field]: value },
+          issues: (r.issues || []).filter(issue => issue.field !== field),
+        }
+      : r))
   }
 
   const handleExportExcel = (sectionData) => {
@@ -687,6 +744,8 @@ export default function SectionsPage() {
             </div>
 
             <div className="p-6 space-y-4">
+              {importStep === 'upload' && (
+              <>
               {/* layout example */}
               <div className="rounded-xl border border-gray-200 overflow-hidden">
                 <div className="px-4 py-2.5 bg-gray-50 border-b border-gray-200 flex items-center justify-between">
@@ -741,13 +800,121 @@ export default function SectionsPage() {
 
               {/* file picker */}
               <div className="flex flex-wrap items-center gap-3">
+                <label className="text-xs font-medium text-gray-600">
+                  Campus
+                  <select value={importCampusId} onChange={e => setImportCampusId(e.target.value)}
+                    className="ml-2 px-2 py-1.5 text-xs border border-gray-200 rounded-lg bg-white text-gray-900">
+                    <option value="">Choose a campus…</option>
+                    {importCampuses.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                  </select>
+                </label>
                 <input ref={importInputRef} type="file" accept=".xlsx,.xls" onChange={(e) => { setImportFile(e.target.files?.[0] || null); setImportRowCount(0); setImportResult(null) }}
                   className="text-sm text-gray-600 file:mr-3 file:px-3 file:py-1.5 file:rounded-lg file:border-0 file:bg-blue-50 file:text-blue-700 file:text-sm file:font-medium hover:file:bg-blue-100" />
-                <ActionButton onClick={handleImportFile} disabled={!importFile || importLoading} icon={importLoading ? Loader2 : Upload}>
-                  {importLoading ? 'Importing…' : 'Start Import'}
+                <ActionButton onClick={() => handlePreviewFile()} disabled={!importFile || !importCampusId || importLoading} icon={importLoading ? Loader2 : Upload}>
+                  {importLoading ? 'Reading…' : 'Preview & Review'}
                 </ActionButton>
                 {importFile && <span className="text-xs text-gray-500">{importFile.name}</span>}
               </div>
+              </>
+              )}
+
+              {/* editable confirmation screen */}
+              {importStep === 'review' && importPreviewData && (
+                <div className="space-y-4">
+                  <div className="rounded-xl bg-blue-50 border border-blue-200 p-3 text-xs text-blue-800 space-y-2">
+                    <p>Review the {importPreviewData.totals?.records || 0} student(s) below. Fix a cell by typing in it;
+                      rows with problems are highlighted. Nothing is saved until you confirm.</p>
+                    <label className="flex items-center gap-2">
+                      <span className="font-semibold">Importing into</span>
+                      <select value={importCampusId}
+                        onChange={e => { setImportCampusId(e.target.value); handlePreviewFile(e.target.value) }}
+                        className="px-2 py-1 text-xs border border-blue-200 rounded-lg bg-white text-gray-900">
+                        {importCampuses.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                      </select>
+                      <span className="text-[10px] text-blue-600">Changing campus re-checks every row.</span>
+                    </label>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    {(importPreviewData.sheets || []).map(s => (
+                      <button key={s.sheet} onClick={() => setActiveSheet(s.sheet)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-medium border ${activeSheet === s.sheet ? 'bg-blue-600 text-white border-blue-600' : 'bg-gray-50 text-gray-600 border-gray-200'}`}>
+                        {s.sheet}
+                        <span className="ml-1 opacity-70">({s.skipped_reason ? 'skipped' : (s.record_count ?? s.records?.length ?? 0)})</span>
+                      </button>
+                    ))}
+                  </div>
+
+                  {(importPreviewData.sheets || []).filter(s => s.sheet === activeSheet).map(s => (
+                    <div key={s.sheet} className="space-y-3">
+                      {s.skipped_reason ? (
+                        <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-3">{s.skipped_reason}</p>
+                      ) : (
+                        <>
+                          <p className="text-xs text-gray-500">
+                            Header row {s.header_row || '?'} &middot; columns read:{' '}
+                            {Object.entries(s.detected_columns || {}).filter(([, col]) => col).map(([field, col]) => `${field} → ${col}`).join(', ') || 'none'}
+                          </p>
+                          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 rounded-xl border border-gray-200 p-3 bg-gray-50">
+                            {['section', 'level_type', 'grade_level', 'strand', 'course'].map(field => (
+                              <label key={field} className="text-[11px] text-gray-500">
+                                {field.replace('_', ' ')}
+                                <input
+                                  list={field === 'section' ? 'import-sections' : undefined}
+                                  value={(sheetDefaults[s.sheet] || {})[field] || ''}
+                                  onChange={e => applySheetDefault(s.sheet, field, e.target.value)}
+                                  className="mt-1 w-full px-2 py-1.5 text-xs border border-gray-200 rounded-lg bg-white text-gray-900" />
+                              </label>
+                            ))}
+                            <datalist id="import-sections">
+                              {sectionsList.map(sec => <option key={sec.id} value={sec.name} />)}
+                            </datalist>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  ))}
+
+                  {editedRecords.some(r => r.sheet === activeSheet) && (
+                    <div className="max-h-[46vh] overflow-auto rounded-xl border border-gray-200">
+                      <table className="w-full text-[11px]">
+                        <thead className="bg-gray-50 text-gray-600 sticky top-0">
+                          <tr>
+                            {['campus', 'lrn', 'last_name', 'first_name', 'middle_name', 'gender', 'grade_level', 'section', 'strand', 'address'].map(field => (
+                              <th key={field} className="px-2 py-1.5 text-left whitespace-nowrap border-b border-gray-200">{field.replace('_', ' ')}</th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {editedRecords.map((r, idx) => r.sheet !== activeSheet ? null : (
+                            <tr key={`${r.sheet}-${r.row}`} className={(r.issues || []).length ? 'bg-amber-50/60' : ''}>
+                              {['campus', 'lrn', 'last_name', 'first_name', 'middle_name', 'gender', 'grade_level', 'section', 'strand', 'address'].map(field => (
+                                <td key={field} className="px-1 py-1 border-b border-gray-100 align-top">
+                                  <input value={r.values?.[field] || ''}
+                                    onChange={e => updateRecord(idx, field, e.target.value)}
+                                    className="w-full min-w-[70px] px-1.5 py-1 border border-gray-200 rounded bg-white text-gray-900" />
+                                  {(r.issues || []).filter(i => i.field === field).map((issue, n) => (
+                                    <span key={n} title={issue.message} className="block text-[9px] text-amber-700 mt-0.5">⚠ {issue.code}</span>
+                                  ))}
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    <ActionButton variant="secondary" onClick={() => setImportStep('upload')} disabled={importLoading}>
+                      Back
+                    </ActionButton>
+                    <ActionButton onClick={handleImportCommit} disabled={importLoading || !editedRecords.length} icon={importLoading ? Loader2 : Check}>
+                      {importLoading ? 'Importing…' : `Confirm & Import ${editedRecords.length} students`}
+                    </ActionButton>
+                  </div>
+                </div>
+              )}
 
               {/* result */}
               {importResult && (

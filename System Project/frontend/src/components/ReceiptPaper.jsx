@@ -33,7 +33,7 @@ function Row({ label, value, mono, small }) {
  * }
  */
 const ReceiptPaper = forwardRef(function ReceiptPaper(
-  { receipt, config, printLogo },
+  { receipt, config, printLogo, campus },
   ref
 ) {
   if (!receipt) return null
@@ -58,6 +58,8 @@ const ReceiptPaper = forwardRef(function ReceiptPaper(
           {config?.school_name || 'School Management System'}
         </p>
         <p className="text-[9px] text-gray-600">{config?.full_address || ''}</p>
+        {campus?.name && <p className="text-[9px] text-gray-600">{campus.name}</p>}
+        {campus?.address && <p className="text-[9px] text-gray-600">{campus.address}</p>}
         {config?.contact_info && (
           <p className="text-[9px] text-gray-600">{config.contact_info}</p>
         )}

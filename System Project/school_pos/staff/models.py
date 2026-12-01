@@ -5,6 +5,8 @@ from django.dispatch import receiver
 
 
 class StaffProfile(models.Model):
+    campuses = models.ManyToManyField("campuses.Campus", blank=True, related_name="staff_profiles")
+    all_campuses = models.BooleanField(default=False)
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name="staff_profile")
     department = models.CharField(max_length=100, blank=True, null=True)
     position = models.CharField(max_length=100, blank=True, null=True)

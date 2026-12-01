@@ -11,6 +11,7 @@ import {
 } from 'lucide-react'
 import PesoSign from '../components/PesoSign'
 import { useSchoolConfig } from '../contexts/SchoolConfigContext'
+import { useCampus } from '../context/CampusContext'
 import { staffName } from '../utils/staffName'
 import { isElectron, printNode } from '../utils/printDocument'
 import { ITEMS_PER_PAGE } from '../constants/list'
@@ -34,6 +35,7 @@ const balanceRanges = [
 
 export default function PendingPaymentsPage() {
   const { config, printLogo } = useSchoolConfig()
+  const { campus } = useCampus()
   // 'all' | 'active' | 'graduated' — graduates keep their balances but sit in
   // their own tab.
   const [statusTab, setStatusTab] = useState('all')
@@ -723,6 +725,8 @@ export default function PendingPaymentsPage() {
                 <div className="flex-1 text-center">
                   <p className="text-lg font-bold text-gray-900 uppercase">{config?.school_name || 'School Name'}</p>
                   {config?.full_address && <p className="text-xs text-gray-600">{config.full_address}</p>}
+                  {campus?.name && <p className="text-xs text-gray-600">{campus.name}</p>}
+                  {campus?.address && <p className="text-xs text-gray-600">{campus.address}</p>}
                   {config?.contact_info && <p className="text-xs text-gray-600">{config.contact_info}</p>}
                   <p className="text-sm font-semibold text-gray-800 mt-2 tracking-wide uppercase">Statement of Account</p>
                 </div>

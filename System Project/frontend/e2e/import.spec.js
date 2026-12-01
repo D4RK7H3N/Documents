@@ -34,7 +34,16 @@ test('big import shows the counter and updates every row in place', async ({ pag
   await expect(page.getByText('Import Students by Strand')).toBeVisible({ timeout: 30000 })
 
   await page.locator('input[type="file"]').setInputFiles(FIXTURE)
-  await page.getByRole('button', { name: 'Start Import' }).click()
+  await page.getByRole('button', { name: 'Preview & Review' }).click()
+
+  // The editable confirmation screen: every sheet is listed, the rows are
+  // laid out for review, and a cell can be corrected before anything is saved.
+  await expect(page.getByText(/Review the 720 student\(s\) below/)).toBeVisible({ timeout: 120000 })
+  const firstCell = page.locator('table tbody tr').first().locator('input').first()
+  const originalValue = await firstCell.inputValue()
+  await firstCell.fill(originalValue)
+
+  await page.getByRole('button', { name: /Confirm & Import 720 students/ }).click()
 
   // The global loading screen with the row count.
   await expect(page.getByText('Importing 720 students')).toBeVisible({ timeout: 60000 })
